@@ -1,0 +1,90 @@
+# CloudFormation Infrastructure
+
+Reusable AWS infrastructure managed with AWS CloudFormation and GitLab CI/CD.
+
+## Purpose
+
+This repository contains reusable CloudFormation infrastructure products
+that can be used across multiple AWS projects and environments.
+
+## Infrastructure Products
+
+- Network
+  - VPC
+  - Subnets
+  - Route Tables
+  - Internet Gateway
+  - NAT Gateway
+  - VPC Endpoints
+
+- Platform
+  - IAM
+  - KMS
+  - SSM Parameter Store
+  - AWS Secrets Manager
+  - Security Groups
+
+- Data
+  - S3
+  - AWS Glue
+  - Lambda
+  - Step Functions
+  - Redshift
+  - Athena
+
+- Observability
+  - CloudWatch
+  - Log Groups
+  - Alarms
+  - Dashboards
+  - SNS
+  - EventBridge
+
+## Repository Structure
+
+```text
+cloudformation-infra/
+├── products/
+│   ├── network/
+│   ├── platform/
+│   ├── data/
+│   └── observability/
+├── ci/
+├── tests/
+├── docs/
+├── .gitlab-ci.yml
+├── .gitignore
+└── README.md
+
+Environments
+
+The infrastructure will support:
+
+DEV
+STAGING
+PROD
+Deployment
+
+Infrastructure deployments will use:
+
+GitLab → GitLab CI/CD → AWS CloudFormation → AWS
+
+Security
+IAM least privilege
+AWS KMS encryption
+AWS Secrets Manager for secrets
+SSM Parameter Store for non-sensitive configuration
+GitLab OIDC for AWS authentication
+No long-lived AWS credentials stored in GitLab
+Infrastructure as Code
+
+All AWS infrastructure is managed through CloudFormation templates.
+
+Each infrastructure product contains:
+
+template.yaml
+metadata.yaml
+
+template.yaml contains the actual CloudFormation infrastructure.
+
+metadata.yaml contains catalog information about the infrastructure product.

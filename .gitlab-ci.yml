@@ -1,0 +1,9 @@
+stages:
+  - validate
+
+validate-repository:
+  stage: validate
+  image: alpine:latest
+  script:
+    - echo "CloudFormation infrastructure repository validation started"
+    - echo "Repository structure is ready"

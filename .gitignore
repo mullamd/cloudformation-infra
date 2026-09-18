@@ -1,0 +1,33 @@
+# AWS / CloudFormation
+.aws/
+*.stack
+*.packaged.yaml
+
+# Secrets and local configuration
+.env
+.env.*
+*.secret
+secrets/
+local-config/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+
+# VS Code
+.vscode/
+*.code-workspace
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+*.log
+
+# Temporary files
+*.tmp
+*.temp
