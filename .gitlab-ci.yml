@@ -7,3 +7,6 @@ validate-repository:
   script:
     - echo "CloudFormation infrastructure repository validation started"
     - echo "Repository structure is ready"
+  rules:
+    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
+    - if: '$CI_COMMIT_BRANCH'
