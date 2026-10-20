@@ -1,12 +1,74 @@
+# GitLab CI/CD pipeline for reusable CloudFormation infrastructure products.
+#
+# Phase 1 (now): validate every template and parameter file on every merge request and on main.
+# Later phases add: cfn-guard policy checks, change set preview, approved deployment
+# to dev -> sit -> preprod -> prod with GitLab OIDC.
+
+# One pipeline per change: merge request pipelines for open MRs,
+# branch pipelines for main, tags and feature/hotfix branches without an MR.
+workflow:
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_COMMIT_BRANCH && $CI_OPEN_MERGE_REQUESTS
+      when: never
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_BRANCH =~ /^(feature|hotfix)\//
+
 stages:
   - validate
+  - test
+  - deploy
 
-validate-repository:
+variables:
+  PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
+  PIP_DISABLE_PIP_VERSION_CHECK: "1"
+  AST_ENABLE_MR_PIPELINES: "true"
+
+default:
+  image: python:3.12-slim
+  interruptible: true
+  cache:
+    key: pip-$CI_JOB_NAME
+    paths:
+      - .cache/pip
+
+include:
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+
+# ---------------------------------------------------------------- validate
+
+lint:yaml:
   stage: validate
-  image: alpine:latest
   script:
-    - echo "CloudFormation infrastructure repository validation started"
-    - echo "Repository structure is ready"
-  rules:
-    - if: '$CI_PIPELINE_SOURCE == "merge_request_event"'
-    - if: '$CI_COMMIT_BRANCH'
+    - pip install --quiet yamllint
+    - yamllint --strict -c .yamllint.yml .
+
+validate:cloudformation:
+  stage: validate
+  script:
+    - pip install --quiet cfn-lint
+    # Lint every product template that has content (empty placeholders are skipped)
+    - |
+      templates=$(find products -name template.yaml -size +0 | sort)
+      if [ -z "$templates" ]; then
+        echo "No product templates with content yet - nothing to lint."
+      else
+        echo "Linting:"; echo "$templates"
+        cfn-lint $templates
+      fi
+
+validate:parameters:
+  stage: validate
+  script:
+    # Every per-environment parameter file must be valid JSON
+    - |
+      files=$(find environments -name '*.json' | sort)
+      if [ -z "$files" ]; then
+        echo "No parameter files yet - nothing to validate."
+      else
+        for f in $files; do
+          python -m json.tool "$f" > /dev/null || { echo "INVALID JSON: $f"; exit 1; }
+          echo "OK  $f"
+        done
+      fi
