@@ -31,6 +31,7 @@ that can be used across multiple AWS projects and environments.
   - Step Functions
   - Redshift
   - Athena
+  - DynamoDB
 
 - Observability
   - CloudWatch
@@ -40,6 +41,13 @@ that can be used across multiple AWS projects and environments.
   - SNS
   - EventBridge
 
+- Streaming
+  - Amazon MSK (Kafka)
+
+- Containers
+  - Amazon EKS
+  - Amazon ECR
+
 ## Repository Structure
 
 ```text
@@ -48,43 +56,58 @@ cloudformation-infra/
 │   ├── network/
 │   ├── platform/
 │   ├── data/
-│   └── observability/
+│   ├── observability/
+│   ├── streaming/
+│   └── containers/
+├── environments/
+│   ├── dev/
+│   ├── sit/
+│   ├── preprod/
+│   └── prod/
 ├── ci/
 ├── tests/
 ├── docs/
 ├── .gitlab-ci.yml
 ├── .gitignore
 └── README.md
+```
 
-Environments
+## Environments
 
 The infrastructure will support:
 
-DEV
-STAGING
-PROD
-Deployment
+- dev
+- sit
+- preprod
+- prod
+
+Each product template is reused in every environment. Per-environment
+parameters live in `environments/<env>/`.
+
+## Deployment
 
 Infrastructure deployments will use:
 
 GitLab → GitLab CI/CD → AWS CloudFormation → AWS
 
-Security
-IAM least privilege
-AWS KMS encryption
-AWS Secrets Manager for secrets
-SSM Parameter Store for non-sensitive configuration
-GitLab OIDC for AWS authentication
-No long-lived AWS credentials stored in GitLab
-Infrastructure as Code
+## Security
+
+- IAM least privilege
+- AWS KMS encryption
+- AWS Secrets Manager for secrets
+- SSM Parameter Store for non-sensitive configuration
+- GitLab OIDC for AWS authentication
+- No long-lived AWS credentials stored in GitLab
+
+## Infrastructure as Code
 
 All AWS infrastructure is managed through CloudFormation templates.
 
 Each infrastructure product contains:
 
-template.yaml
-metadata.yaml
+- `template.yaml`
+- `metadata.yaml`
 
-template.yaml contains the actual CloudFormation infrastructure.
+`template.yaml` contains the actual CloudFormation infrastructure.
 
-metadata.yaml contains catalog information about the infrastructure product.
+`metadata.yaml` contains catalog information about the infrastructure product.
