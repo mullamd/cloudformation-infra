@@ -1,0 +1,34 @@
+name: network
+version: 1.0.0
+description: >-
+  VPC with public and private subnets across two Availability Zones, free S3 and
+  DynamoDB gateway endpoints, and an optional NAT gateway.
+owner: platform-team
+template: template.yaml
+
+depends_on: []
+used_by: [platform, data, streaming, containers]
+
+parameters:
+  ProjectName: Short project name for resource names and SSM prefix (default pfp)
+  Environment: dev | sit | preprod | prod
+  Owner: Owner tag value
+  VpcCidr: VPC CIDR block
+  PublicSubnetACidr: Public subnet, Availability Zone A
+  PublicSubnetBCidr: Public subnet, Availability Zone B
+  PrivateSubnetACidr: Private subnet, Availability Zone A
+  PrivateSubnetBCidr: Private subnet, Availability Zone B
+  EnableNatGateway: "true | false (default false: about $32/month when enabled)"
+
+ssm_parameters:
+  - /<ProjectName>/<Environment>/network/vpc-id
+  - /<ProjectName>/<Environment>/network/vpc-cidr
+  - /<ProjectName>/<Environment>/network/private-subnet-ids
+  - /<ProjectName>/<Environment>/network/public-subnet-ids
+  - /<ProjectName>/<Environment>/network/private-route-table-ids
+
+cost:
+  default: "$0: VPC, subnets, route tables and gateway endpoints are free"
+  with_nat_gateway: "about $32/month plus data processing"
+
+stack_name: <ProjectName>-<Environment>-network
