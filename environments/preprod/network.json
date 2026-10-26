@@ -1,0 +1,11 @@
+[
+  {"ParameterKey": "ProjectName", "ParameterValue": "pfp"},
+  {"ParameterKey": "Environment", "ParameterValue": "preprod"},
+  {"ParameterKey": "Owner", "ParameterValue": "md-mulla"},
+  {"ParameterKey": "VpcCidr", "ParameterValue": "10.30.0.0/16"},
+  {"ParameterKey": "PublicSubnetACidr", "ParameterValue": "10.30.0.0/24"},
+  {"ParameterKey": "PublicSubnetBCidr", "ParameterValue": "10.30.1.0/24"},
+  {"ParameterKey": "PrivateSubnetACidr", "ParameterValue": "10.30.10.0/24"},
+  {"ParameterKey": "PrivateSubnetBCidr", "ParameterValue": "10.30.11.0/24"},
+  {"ParameterKey": "EnableNatGateway", "ParameterValue": "false"}
+]
