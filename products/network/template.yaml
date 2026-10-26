@@ -1,0 +1,350 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Network product: VPC with public and private subnets across two Availability Zones,
+  free S3 and DynamoDB gateway endpoints, and an optional NAT gateway.
+  Publishes VPC and subnet IDs to SSM Parameter Store for other products and pipelines.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: "Naming"}
+        Parameters: [ProjectName, Environment, Owner]
+      - Label: {default: "Addressing"}
+        Parameters: [VpcCidr, PublicSubnetACidr, PublicSubnetBCidr, PrivateSubnetACidr, PrivateSubnetBCidr]
+      - Label: {default: "Options"}
+        Parameters: [EnableNatGateway]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: pfp
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Short lowercase project name used in resource names and the SSM prefix.
+  Environment:
+    Type: String
+    AllowedValues: [dev, sit, preprod, prod]
+    Description: Deployment environment.
+  Owner:
+    Type: String
+    Default: platform-team
+    Description: Owner tag value.
+  VpcCidr:
+    Type: String
+    Default: 10.10.0.0/16
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+    Description: CIDR block for the VPC.
+  PublicSubnetACidr:
+    Type: String
+    Default: 10.10.0.0/24
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+    Description: Public subnet CIDR, Availability Zone A.
+  PublicSubnetBCidr:
+    Type: String
+    Default: 10.10.1.0/24
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+    Description: Public subnet CIDR, Availability Zone B.
+  PrivateSubnetACidr:
+    Type: String
+    Default: 10.10.10.0/24
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+    Description: Private subnet CIDR, Availability Zone A.
+  PrivateSubnetBCidr:
+    Type: String
+    Default: 10.10.11.0/24
+    AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
+    Description: Private subnet CIDR, Availability Zone B.
+  EnableNatGateway:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create a NAT gateway so private subnets can reach the internet (about $32/month plus data).
+      Not needed for this platform: private resources use gateway endpoints.
+
+Conditions:
+  CreateNatGateway: !Equals [!Ref EnableNatGateway, "true"]
+
+Resources:
+  # ------------------------------------------------------------------ VPC
+  Vpc:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: !Ref VpcCidr
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-vpc"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-igw"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  InternetGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref Vpc
+      InternetGatewayId: !Ref InternetGateway
+
+  # -------------------------------------------------------------- Subnets
+  PublicSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PublicSubnetACidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-public-a"}
+        - {Key: Tier, Value: public}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PublicSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PublicSubnetBCidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: true
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-public-b"}
+        - {Key: Tier, Value: public}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PrivateSubnetA:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PrivateSubnetACidr
+      AvailabilityZone: !Select [0, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-private-a"}
+        - {Key: Tier, Value: private}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PrivateSubnetB:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref Vpc
+      CidrBlock: !Ref PrivateSubnetBCidr
+      AvailabilityZone: !Select [1, !GetAZs ""]
+      MapPublicIpOnLaunch: false
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-private-b"}
+        - {Key: Tier, Value: private}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  # ---------------------------------------------------------- Public routing
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-public-rt"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PublicDefaultRoute:
+    Type: AWS::EC2::Route
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetA
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnetB
+      RouteTableId: !Ref PublicRouteTable
+
+  # --------------------------------------------------------- Private routing
+  PrivateRouteTableA:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-private-rt-a"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PrivateRouteTableB:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref Vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-private-rt-b"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PrivateSubnetARouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetA
+      RouteTableId: !Ref PrivateRouteTableA
+
+  PrivateSubnetBRouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PrivateSubnetB
+      RouteTableId: !Ref PrivateRouteTableB
+
+  # ------------------------------------------- Optional NAT gateway (one, AZ A)
+  NatGatewayEip:
+    Type: AWS::EC2::EIP
+    Condition: CreateNatGateway
+    DependsOn: InternetGatewayAttachment
+    Properties:
+      Domain: vpc
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-nat-eip"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Condition: CreateNatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEip.AllocationId
+      SubnetId: !Ref PublicSubnetA
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-nat"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  PrivateRouteANat:
+    Type: AWS::EC2::Route
+    Condition: CreateNatGateway
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableA
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  PrivateRouteBNat:
+    Type: AWS::EC2::Route
+    Condition: CreateNatGateway
+    Properties:
+      RouteTableId: !Ref PrivateRouteTableB
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  # ------------------------------------------------ Gateway endpoints (free)
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
+
+  DynamoDbGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
+      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
+
+  # ------------------------------------------- SSM contract for other products
+  VpcIdParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/network/vpc-id"
+      Type: String
+      Value: !Ref Vpc
+      Description: VPC ID
+      Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
+
+  VpcCidrParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/network/vpc-cidr"
+      Type: String
+      Value: !Ref VpcCidr
+      Description: VPC CIDR block
+      Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
+
+  PrivateSubnetIdsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/network/private-subnet-ids"
+      Type: StringList
+      Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+      Description: Private subnet IDs (comma-separated)
+      Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
+
+  PublicSubnetIdsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/network/public-subnet-ids"
+      Type: StringList
+      Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+      Description: Public subnet IDs (comma-separated)
+      Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
+
+  PrivateRouteTableIdsParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/network/private-route-table-ids"
+      Type: StringList
+      Value: !Join [",", [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]]
+      Description: Private route table IDs (comma-separated)
+      Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
+
+Outputs:
+  VpcId:
+    Description: VPC ID
+    Value: !Ref Vpc
+  VpcCidr:
+    Description: VPC CIDR block
+    Value: !Ref VpcCidr
+  PublicSubnetIds:
+    Description: Public subnet IDs
+    Value: !Join [",", [!Ref PublicSubnetA, !Ref PublicSubnetB]]
+  PrivateSubnetIds:
+    Description: Private subnet IDs
+    Value: !Join [",", [!Ref PrivateSubnetA, !Ref PrivateSubnetB]]
+  PrivateRouteTableIds:
+    Description: Private route table IDs
+    Value: !Join [",", [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]]
+  NatGatewayEnabled:
+    Description: Whether a NAT gateway was created
+    Value: !Ref EnableNatGateway
