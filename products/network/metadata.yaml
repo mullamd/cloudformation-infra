@@ -32,3 +32,39 @@ cost:
   with_nat_gateway: "about $32/month plus data processing"
 
 stack_name: <ProjectName>-<Environment>-network
+
+# Every environment uses the same template with its own parameter file.
+# CIDR ranges do not overlap, so environments could be peered later without conflicts.
+environments:
+  dev:
+    stack_name: pfp-dev-network
+    parameter_file: environments/dev/network.json
+    vpc_cidr: 10.10.0.0/16
+    public_subnets: [10.10.0.0/24, 10.10.1.0/24]
+    private_subnets: [10.10.10.0/24, 10.10.11.0/24]
+    nat_gateway: false
+    deployment: automatic after merge to main
+  sit:
+    stack_name: pfp-sit-network
+    parameter_file: environments/sit/network.json
+    vpc_cidr: 10.20.0.0/16
+    public_subnets: [10.20.0.0/24, 10.20.1.0/24]
+    private_subnets: [10.20.10.0/24, 10.20.11.0/24]
+    nat_gateway: false
+    deployment: automatic after dev succeeds
+  preprod:
+    stack_name: pfp-preprod-network
+    parameter_file: environments/preprod/network.json
+    vpc_cidr: 10.30.0.0/16
+    public_subnets: [10.30.0.0/24, 10.30.1.0/24]
+    private_subnets: [10.30.10.0/24, 10.30.11.0/24]
+    nat_gateway: false
+    deployment: manual approval
+  prod:
+    stack_name: pfp-prod-network
+    parameter_file: environments/prod/network.json
+    vpc_cidr: 10.40.0.0/16
+    public_subnets: [10.40.0.0/24, 10.40.1.0/24]
+    private_subnets: [10.40.10.0/24, 10.40.11.0/24]
+    nat_gateway: false
+    deployment: release tag + manual approval
