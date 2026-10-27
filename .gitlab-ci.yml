@@ -48,11 +48,12 @@ validate:cloudformation:
   stage: validate
   script:
     - pip install --quiet cfn-lint
-    # Lint every product template that has content (empty placeholders are skipped)
+    # Lint every product template and bootstrap template that has content
+    # (empty placeholders are skipped)
     - |
-      templates=$(find products -name template.yaml -size +0 | sort)
+      templates=$( (find products -name template.yaml -size +0; find bootstrap -name '*.yaml' -size +0 2>/dev/null) | sort)
       if [ -z "$templates" ]; then
-        echo "No product templates with content yet - nothing to lint."
+        echo "No templates with content yet - nothing to lint."
       else
         echo "Linting:"; echo "$templates"
         cfn-lint $templates

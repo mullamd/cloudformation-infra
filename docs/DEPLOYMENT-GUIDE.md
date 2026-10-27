@@ -13,8 +13,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | # | Step | Status |
 |---|---|---|
 | 1 | Check that your computer can talk to AWS | ✅ Done |
-| 2 | Write the bootstrap template (GitLab OIDC provider + deploy role) | ⏳ Next |
-| 3 | Deploy the bootstrap stack once, from your computer | |
+| 2 | Write the bootstrap template (GitLab OIDC provider + deploy role) | ✅ Done |
+| 3 | Deploy the bootstrap stack once, from your computer | ⏳ Next |
 | 4 | Add the deploy job to the pipeline | |
 | 5 | Deploy the network product to dev | |
 
@@ -77,13 +77,54 @@ Example output:
 ## Step 2: Write the bootstrap template (GitLab OIDC provider + deploy role)
 
 ### What
-A small CloudFormation template, `bootstrap/gitlab-oidc.yaml`, that creates:
+A small CloudFormation template, [`bootstrap/gitlab-oidc.yaml`](../bootstrap/gitlab-oidc.yaml), that creates three things:
 
-| Resource | Purpose |
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ 1. GitLab OIDC provider                                              │
+│    "AWS, trust identity tokens signed by https://gitlab.com"         │
+├──────────────────────────────────────────────────────────────────────┤
+│ 2. GitLab deploy role            <ProjectName>-gitlab-infra-deploy-role │
+│    Used BY the pipeline                                              │
+│    Trust:  only this GitLab project, only from branch main           │
+│    Can:    run CloudFormation on <ProjectName>-* stacks, read SSM,   │
+│            and hand the execution role to CloudFormation             │
+│    Cannot: create VPCs, IAM roles or other resources by itself       │
+├──────────────────────────────────────────────────────────────────────┤
+│ 3. CloudFormation execution role <ProjectName>-cfn-execution-role    │
+│    Used BY CloudFormation (only CloudFormation can assume it)        │
+│    Can:    create the actual resources (networking + SSM for now)    │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `ProjectName` | `pfp` | Prefix for roles, stack names and SSM parameters the role may manage |
+| `GitLabProjectPath` | `cloud-engineering-lab1/cloudformation-infra` | The only GitLab project allowed to deploy (path from the URL) |
+| `AllowedBranch` | `main` | Only pipelines on this protected branch may deploy; feature branches can validate but never deploy |
+| `GitLabAudience` | `https://gitlab.com` | Expected `aud` claim; must match `id_tokens` in `.gitlab-ci.yml` |
+
+### Why two roles (separation of duties)
+| | One role | Two roles (this design) |
+|---|---|---|
+| Pipeline credentials | Can create anything directly | Can only ask CloudFormation to deploy a reviewed template |
+| If a pipeline job were compromised | Attacker gets full power | Attacker can only run CloudFormation, which is logged and visible as a stack |
+| Audit | Mixed direct actions | Every resource change goes through CloudFormation |
+
+> Analogy: the deploy role is a **manager** who approves work orders; the execution role is the **builder** who does the work, only on approved orders.
+
+The execution role follows **least privilege**: today it can manage networking and the project's SSM parameters only. Permissions are added product by product (streaming, data, containers...) as each product is built.
+
+### Key security details in the template
+| Detail | Why |
 |---|---|
-| OIDC identity provider for `gitlab.com` | Tells AWS to trust identity tokens issued by GitLab |
-| IAM deploy role | The permissions the pipeline receives (deploy CloudFormation stacks) |
-| Trust policy on the role | **Who** may use it: only this GitLab project, and only from protected branches/environments |
+| Trust condition `gitlab.com:sub` = `project_path:<project>:ref_type:branch:ref:main` | Another GitLab project, a fork, or a feature branch cannot assume the role |
+| Trust condition `gitlab.com:aud` | The token must have been issued for AWS, not for another service |
+| `iam:PassRole` only for the execution role, only to `cloudformation.amazonaws.com` | The pipeline cannot hand the execution role to anything else |
+| CloudFormation permissions limited to stacks named `<ProjectName>-*` | The pipeline cannot touch other stacks in the account |
+| SSM access limited to `/<ProjectName>/*` | Read only this project's parameters |
+| Execution role trust limited by `aws:SourceAccount` | Only CloudFormation in this account can use it |
+| `MaxSessionDuration: 3600` | Pipeline credentials expire after one hour at most |
 
 ### Why: the chicken-and-egg problem
 The pipeline should deploy everything automatically, but to do that it needs permission in AWS, and that permission is itself an AWS resource. The pipeline cannot create its own access, so this one small stack is deployed **once, by a person**. After that, the pipeline deploys everything else.
@@ -110,7 +151,18 @@ The pipeline should deploy everything automatically, but to do that it needs per
 ```
 
 ### How (this step)
-Write `bootstrap/gitlab-oidc.yaml` on a feature branch, validate it with cfn-lint, review it in a merge request. **Nothing is deployed in this step.**
+Write `bootstrap/gitlab-oidc.yaml` on a feature branch, validate it, and review it in a merge request. **Nothing is deployed in this step.**
+
+```powershell
+cfn-lint bootstrap/gitlab-oidc.yaml
+yamllint --strict -c .yamllint.yml bootstrap/gitlab-oidc.yaml
+# Ask AWS to check the syntax (read-only, creates nothing):
+aws cloudformation validate-template --template-body file://bootstrap/gitlab-oidc.yaml --region us-east-1
+```
+
+`validate-template` reports `"Capabilities": ["CAPABILITY_NAMED_IAM"]`: AWS requires you to explicitly acknowledge templates that create named IAM roles. That flag is added when deploying in Step 3.
+
+The pipeline's `validate:cloudformation` job lints `bootstrap/*.yaml` as well as product templates.
 
 ### Advantages
 | Advantage | Detail |
@@ -130,4 +182,4 @@ Write `bootstrap/gitlab-oidc.yaml` on a feature branch, validate it with cfn-lin
 | Pipeline later gets `Not authorized to perform sts:AssumeRoleWithWebIdentity` | Trust policy does not match the project path, branch, or audience |
 
 ### Interview answer
-> "GitLab authenticates to AWS with OIDC. A bootstrap CloudFormation stack, deployed once, creates the GitLab identity provider and a deploy role whose trust policy only allows our project from protected branches. Jobs exchange GitLab's short-lived token for temporary AWS credentials, so no access keys are stored in GitLab."
+> "GitLab authenticates to AWS with OIDC. A bootstrap CloudFormation stack, deployed once, creates the GitLab identity provider and two roles. The deploy role's trust policy only allows our project from the main branch, and it can only drive CloudFormation and pass a separate execution role to it. The execution role, usable only by CloudFormation, creates the resources with least-privilege permissions that grow product by product. Jobs exchange GitLab's short-lived token for one-hour AWS credentials, so no access keys are stored in GitLab."

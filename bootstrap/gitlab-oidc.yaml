@@ -1,0 +1,209 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Bootstrap: lets GitLab CI/CD deploy CloudFormation with short-lived credentials (OIDC).
+  Deployed ONCE by a person; everything else is deployed by the pipeline.
+  Creates the GitLab OIDC provider, a deploy role for the pipeline, and a
+  CloudFormation execution role that actually creates resources.
+
+# Deploy (once, from a logged-in workstation):
+#   aws cloudformation deploy \
+#     --template-file bootstrap/gitlab-oidc.yaml \
+#     --stack-name pfp-bootstrap-gitlab-oidc \
+#     --capabilities CAPABILITY_NAMED_IAM \
+#     --region us-east-1
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: pfp
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Prefix for role names, stack names and SSM parameters this role may manage.
+  GitLabProjectPath:
+    Type: String
+    Default: cloud-engineering-lab1/cloudformation-infra
+    Description: GitLab project allowed to assume the deploy role (group/project path from the URL).
+  AllowedBranch:
+    Type: String
+    Default: main
+    Description: Only pipelines on this protected branch may deploy.
+  GitLabAudience:
+    Type: String
+    Default: https://gitlab.com
+    Description: Expected "aud" claim; must match id_tokens aud in .gitlab-ci.yml.
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # 1. GitLab OIDC provider: "AWS, trust identity tokens signed by gitlab.com"
+  # ---------------------------------------------------------------------------
+  GitLabOidcProvider:
+    Type: AWS::IAM::OIDCProvider
+    Properties:
+      Url: https://gitlab.com
+      ClientIdList:
+        - !Ref GitLabAudience
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: ManagedBy, Value: CloudFormation}
+        - {Key: Purpose, Value: gitlab-ci-oidc}
+
+  # ---------------------------------------------------------------------------
+  # 2. Deploy role: assumed BY the pipeline. Can only drive CloudFormation and
+  #    hand the execution role to it; cannot create resources directly.
+  # ---------------------------------------------------------------------------
+  GitLabDeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-gitlab-infra-deploy-role"
+      Description: Assumed by GitLab CI/CD (OIDC) to deploy CloudFormation stacks.
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: GitLabProtectedBranchOnly
+            Effect: Allow
+            Principal:
+              Federated: !Ref GitLabOidcProvider
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "gitlab.com:aud": !Ref GitLabAudience
+                "gitlab.com:sub": !Sub "project_path:${GitLabProjectPath}:ref_type:branch:ref:${AllowedBranch}"
+      Policies:
+        - PolicyName: deploy-cloudformation
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ManageProjectStacks
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateStack
+                  - cloudformation:UpdateStack
+                  - cloudformation:DeleteStack
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:DetectStackDrift
+                  - cloudformation:DescribeStackResourceDrifts
+                Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-*/*"
+              - Sid: AccountLevelReadOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:ListStacks
+                  - cloudformation:DescribeStackDriftDetectionStatus
+                Resource: "*"
+              - Sid: PassExecutionRoleToCloudFormationOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !GetAtt CloudFormationExecutionRole.Arn
+                Condition:
+                  StringEquals:
+                    iam:PassedToService: cloudformation.amazonaws.com
+              - Sid: ReadProjectParameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*"
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: ManagedBy, Value: CloudFormation}
+        - {Key: Purpose, Value: gitlab-ci-deploy}
+
+  # ---------------------------------------------------------------------------
+  # 3. Execution role: assumed BY CloudFormation to create the resources.
+  #    Grows one product at a time (network now; streaming, data, ... later).
+  # ---------------------------------------------------------------------------
+  CloudFormationExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-cfn-execution-role"
+      Description: Used only by AWS CloudFormation to create and update project resources.
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudFormationInThisAccountOnly
+            Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Policies:
+        - PolicyName: network-product
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadNetworkState
+                Effect: Allow
+                Action:
+                  - ec2:Describe*
+                Resource: "*"
+              - Sid: ManageNetwork
+                Effect: Allow
+                Action:
+                  - ec2:CreateVpc
+                  - ec2:DeleteVpc
+                  - ec2:ModifyVpcAttribute
+                  - ec2:CreateSubnet
+                  - ec2:DeleteSubnet
+                  - ec2:ModifySubnetAttribute
+                  - ec2:CreateInternetGateway
+                  - ec2:DeleteInternetGateway
+                  - ec2:AttachInternetGateway
+                  - ec2:DetachInternetGateway
+                  - ec2:CreateRouteTable
+                  - ec2:DeleteRouteTable
+                  - ec2:CreateRoute
+                  - ec2:DeleteRoute
+                  - ec2:ReplaceRoute
+                  - ec2:AssociateRouteTable
+                  - ec2:DisassociateRouteTable
+                  - ec2:CreateVpcEndpoint
+                  - ec2:ModifyVpcEndpoint
+                  - ec2:DeleteVpcEndpoints
+                  - ec2:AllocateAddress
+                  - ec2:ReleaseAddress
+                  - ec2:CreateNatGateway
+                  - ec2:DeleteNatGateway
+                  - ec2:CreateTags
+                  - ec2:DeleteTags
+                Resource: "*"
+              - Sid: ManageProjectParameters
+                Effect: Allow
+                Action:
+                  - ssm:PutParameter
+                  - ssm:DeleteParameter
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:AddTagsToResource
+                  - ssm:RemoveTagsFromResource
+                  - ssm:ListTagsForResource
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*"
+              - Sid: DescribeParameters
+                Effect: Allow
+                Action: ssm:DescribeParameters
+                Resource: "*"
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: ManagedBy, Value: CloudFormation}
+        - {Key: Purpose, Value: cloudformation-execution}
+
+Outputs:
+  GitLabOidcProviderArn:
+    Description: GitLab OIDC identity provider
+    Value: !Ref GitLabOidcProvider
+  GitLabDeployRoleArn:
+    Description: Set as the AWS_ROLE_ARN CI/CD variable in GitLab
+    Value: !GetAtt GitLabDeployRole.Arn
+  CloudFormationExecutionRoleArn:
+    Description: Passed to CloudFormation with --role-arn
+    Value: !GetAtt CloudFormationExecutionRole.Arn
