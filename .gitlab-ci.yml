@@ -1,8 +1,15 @@
 # GitLab CI/CD pipeline for reusable CloudFormation infrastructure products.
 #
-# Phase 1 (now): validate every template and parameter file on every merge request and on main.
-# Later phases add: cfn-guard policy checks, change set preview, approved deployment
-# to dev -> sit -> preprod -> prod with GitLab OIDC.
+# validate: every template and parameter file, on every merge request and on main.
+# deploy:   from main only, with GitLab OIDC (no stored AWS keys). Each deploy creates a
+#           change set, prints the plan, then executes it with the CloudFormation
+#           execution role. Starts with network -> dev; more products and environments
+#           reuse the .cfn-deploy template below.
+#
+# Required CI/CD variables (Settings -> CI/CD -> Variables, all "Protected"):
+#   AWS_ROLE_ARN            deploy role from the bootstrap stack
+#   CFN_EXECUTION_ROLE_ARN  CloudFormation execution role from the bootstrap stack
+#   AWS_DEFAULT_REGION      us-east-1
 
 # One pipeline per change: merge request pipelines for open MRs,
 # branch pipelines for main, tags and feature/hotfix branches without an MR.
@@ -73,3 +80,94 @@ validate:parameters:
           echo "OK  $f"
         done
       fi
+
+# ------------------------------------------------------------------ deploy
+
+# Reusable deploy template. A deploy job only sets STACK_NAME, TEMPLATE_FILE,
+# PARAMETER_FILE and an environment, then "extends: .cfn-deploy".
+.cfn-deploy:
+  stage: deploy
+  image:
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+  interruptible: false          # never cancel a deployment half-way
+  cache: []
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com   # must match GitLabAudience in bootstrap/gitlab-oidc.yaml
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH   # deploy from main only
+  before_script:
+    # 1. OIDC: give the AWS CLI GitLab's token; it assumes AWS_ROLE_ARN automatically
+    #    and receives temporary credentials (max 1 hour). No AWS keys are stored.
+    - echo "$GITLAB_OIDC_TOKEN" > /tmp/web-identity-token
+    - export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/web-identity-token
+    - export AWS_ROLE_SESSION_NAME="gitlab-${CI_PROJECT_NAME}-${CI_PIPELINE_ID}"
+    - echo "Logged in to AWS as:"
+    - aws sts get-caller-identity --query Arn --output text
+  script:
+    - |
+      CHANGE_SET="gitlab-${CI_PIPELINE_ID}-${CI_JOB_ID}"
+
+      # 2. Create the plan (change set). CREATE for a new stack (or one still waiting for
+      #    its first change set), UPDATE for an existing one.
+      STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "NONE")
+      case "$STATUS" in
+        NONE|REVIEW_IN_PROGRESS) TYPE=CREATE ;;
+        *) TYPE=UPDATE ;;
+      esac
+      echo "Current stack status: $STATUS"
+      echo "Creating $TYPE change set for stack $STACK_NAME"
+      aws cloudformation create-change-set \
+        --stack-name "$STACK_NAME" \
+        --change-set-name "$CHANGE_SET" \
+        --change-set-type "$TYPE" \
+        --template-body "file://$TEMPLATE_FILE" \
+        --parameters "file://$PARAMETER_FILE" \
+        --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+        --tags Key=ManagedBy,Value=CloudFormation Key=DeployedBy,Value=gitlab-ci \
+        > /dev/null
+
+      if ! aws cloudformation wait change-set-create-complete \
+          --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"; then
+        REASON=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+          --change-set-name "$CHANGE_SET" --query StatusReason --output text)
+        case "$REASON" in
+          *"didn't contain changes"*|*"No updates are to be performed"*)
+            echo "No changes: stack $STACK_NAME is already up to date."
+            aws cloudformation delete-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+            exit 0 ;;
+        esac
+        echo "Change set failed: $REASON"
+        exit 1
+      fi
+
+      # 3. Show the plan in the job log (audit trail).
+      echo "Planned changes:"
+      aws cloudformation describe-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET" \
+        --query "Changes[].ResourceChange.{Action:Action,Resource:LogicalResourceId,Type:ResourceType,Replacement:Replacement}" \
+        --output table
+
+      # 4. Apply the plan and wait until CloudFormation finishes.
+      aws cloudformation execute-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+      if [ "$TYPE" = "CREATE" ]; then
+        aws cloudformation wait stack-create-complete --stack-name "$STACK_NAME"
+      else
+        aws cloudformation wait stack-update-complete --stack-name "$STACK_NAME"
+      fi
+
+      # 5. Show the result.
+      echo "Stack $STACK_NAME deployed. Outputs:"
+      aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}" --output table
+
+deploy:network:dev:
+  extends: .cfn-deploy
+  resource_group: pfp-dev-network   # one deployment of this stack at a time
+  environment:
+    name: dev
+  variables:
+    STACK_NAME: pfp-dev-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/dev/network.json
