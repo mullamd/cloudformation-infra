@@ -14,9 +14,12 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 |---|---|---|
 | 1 | Check that your computer can talk to AWS | ✅ Done |
 | 2 | Write the bootstrap template (GitLab OIDC provider + deploy role) | ✅ Done |
-| 3 | Deploy the bootstrap stack once, from your computer | ⏳ Next |
-| 4 | Add the deploy job to the pipeline | |
-| 5 | Deploy the network product to dev | |
+| 3 | Deploy the bootstrap stack once, from your computer | ✅ Done |
+| 4 | Add the deploy job to the pipeline (CI/CD variables + `.cfn-deploy`) | ✅ Done |
+| 5 | Deploy the network product to dev through the pipeline | ✅ Done |
+| 6 | Next infrastructure product (`platform`) | ⏳ Planned |
+
+Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
 
 ---
 
@@ -183,3 +186,478 @@ The pipeline's `validate:cloudformation` job lints `bootstrap/*.yaml` as well as
 
 ### Interview answer
 > "GitLab authenticates to AWS with OIDC. A bootstrap CloudFormation stack, deployed once, creates the GitLab identity provider and two roles. The deploy role's trust policy only allows our project from the main branch, and it can only drive CloudFormation and pass a separate execution role to it. The execution role, usable only by CloudFormation, creates the resources with least-privilege permissions that grow product by product. Jobs exchange GitLab's short-lived token for one-hour AWS credentials, so no access keys are stored in GitLab."
+
+---
+
+## Step 3: Deploy the bootstrap stack once, from your computer
+
+### What
+Create the GitLab OIDC provider, the deploy role and the execution role in the AWS account (`us-east-1`), using the Step 2 template. This is the **only** stack deployed by a person; the pipeline deploys everything else.
+
+### Why
+The pipeline cannot deploy anything until it has a way into AWS. This stack is that way in: the "first key".
+
+### How: plan first, then apply
+
+**3a. Create the plan (change set) without applying it**
+
+```powershell
+cd <path-to>\cloudformation-infra
+aws cloudformation deploy `
+  --template-file bootstrap/gitlab-oidc.yaml `
+  --stack-name pfp-bootstrap-gitlab-oidc `
+  --capabilities CAPABILITY_NAMED_IAM `
+  --region us-east-1 `
+  --no-execute-changeset
+```
+
+Output:
+```
+Waiting for changeset to be created..
+Changeset created successfully. Run the following command to review changes:
+aws cloudformation describe-change-set --change-set-name arn:aws:cloudformation:us-east-1:<account>:changeSet/...
+```
+
+**Review the plan:**
+```powershell
+aws cloudformation describe-change-set --change-set-name "<change-set-arn>" --region us-east-1 `
+  --query "Changes[].ResourceChange.{Action:Action,LogicalId:LogicalResourceId,Type:ResourceType,Replacement:Replacement}"
+```
+
+| Action | Resource | Type |
+|---|---|---|
+| Add | `GitLabOidcProvider` | `AWS::IAM::OIDCProvider` |
+| Add | `GitLabDeployRole` | `AWS::IAM::Role` |
+| Add | `CloudFormationExecutionRole` | `AWS::IAM::Role` |
+
+How to read any change set:
+
+| Look for | Good sign | Warning sign |
+|---|---|---|
+| Action | `Add` only for a new stack | Unexpected `Modify` or `Remove` |
+| Replacement | empty or `False` | `True`: the resource is deleted and recreated (data loss for databases) |
+| Count | Matches the resources you expect | Extra or missing resources |
+
+Status while waiting for review: change set `CREATE_COMPLETE` / execution `AVAILABLE`; stack `REVIEW_IN_PROGRESS`.
+
+**3b. Apply the plan and wait**
+
+```powershell
+aws cloudformation execute-change-set --change-set-name "<change-set-arn>" --region us-east-1
+aws cloudformation wait stack-create-complete --stack-name pfp-bootstrap-gitlab-oidc --region us-east-1
+```
+
+`execute-change-set` prints nothing; `wait` returns after about a minute with no output on success.
+
+**Verify in AWS, not just in code**
+
+```powershell
+aws cloudformation describe-stacks --stack-name pfp-bootstrap-gitlab-oidc --region us-east-1 `
+  --query "Stacks[0].{Status:StackStatus,Outputs:Outputs}"
+aws iam get-role --role-name pfp-gitlab-infra-deploy-role `
+  --query "Role.AssumeRolePolicyDocument.Statement[0].Condition"
+```
+
+| Check | Result |
+|---|---|
+| Stack status | `CREATE_COMPLETE` |
+| OIDC provider | `arn:aws:iam::<account>:oidc-provider/gitlab.com` |
+| Trust condition `gitlab.com:aud` | `https://gitlab.com` |
+| Trust condition `gitlab.com:sub` | `project_path:cloud-engineering-lab1/cloudformation-infra:ref_type:branch:ref:main` |
+| `MaxSessionDuration` | `3600` |
+
+**Stack outputs, used in Step 4** (stored as GitLab CI/CD variables, not in the repository, because they contain the account ID):
+
+| Output | GitLab variable |
+|---|---|
+| `GitLabDeployRoleArn` = `arn:aws:iam::<account>:role/pfp-gitlab-infra-deploy-role` | `AWS_ROLE_ARN` |
+| `CloudFormationExecutionRoleArn` = `arn:aws:iam::<account>:role/pfp-cfn-execution-role` | `CFN_EXECUTION_ROLE_ARN` |
+
+Stack status lifecycle seen in this step: `REVIEW_IN_PROGRESS` → `CREATE_IN_PROGRESS` → `CREATE_COMPLETE`.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| No surprises | The change set shows exactly what will be created before anything happens |
+| Same flow as production | Plan → review → apply is what the pipeline will do for prod, with an approval in the middle |
+| Repeatable and reversible | The whole bootstrap can be recreated from Git, or removed with one `delete-stack` |
+| Verified | Reading the trust policy back from IAM proves the security conditions are exactly right |
+| Free | IAM roles and OIDC providers cost nothing |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `Requires capabilities: [CAPABILITY_NAMED_IAM]` | Flag missing | Add `--capabilities CAPABILITY_NAMED_IAM` |
+| `AccessDenied` (iam:CreateRole, iam:CreateOpenIDConnectProvider) | The person deploying lacks IAM permissions | Use an identity with administrator access for the bootstrap |
+| `EntityAlreadyExists` for the OIDC provider | The account already has a `gitlab.com` provider | Remove the provider from the template and reference the existing one |
+| `No changes to deploy` | The stack already matches the template | Nothing to do |
+| Stack `ROLLBACK_COMPLETE` | Creation failed and was rolled back | Read the reason with `aws cloudformation describe-stack-events`, fix, then `delete-stack` and deploy again |
+| `wait` prints `Waiter StackCreateComplete failed` | Creation failed | Check `describe-stack-events` for the first `CREATE_FAILED` event |
+
+### Interview answer
+> "I deployed the bootstrap stack once from my workstation, still as CloudFormation. I created the change set first with `--no-execute-changeset`, confirmed it only added the OIDC provider and two roles with no replacements, then executed it. Afterwards I verified the trust policy directly in IAM, so only our project's main branch can assume the deploy role, and stored the role ARNs as GitLab CI/CD variables for the pipeline."
+
+---
+
+## Step 4: Add the deploy job to the pipeline
+
+Two parts: **4a** store the role ARNs and region as GitLab CI/CD variables; **4b** add the deploy job to `.gitlab-ci.yml`.
+
+### What
+
+**4a. CI/CD variables** (GitLab project → Settings → CI/CD → Variables)
+
+| Key | Value | Answers |
+|---|---|---|
+| `AWS_ROLE_ARN` | `arn:aws:iam::<account>:role/pfp-gitlab-infra-deploy-role` | Which role does GitLab log in as? |
+| `CFN_EXECUTION_ROLE_ARN` | `arn:aws:iam::<account>:role/pfp-cfn-execution-role` | Which role does CloudFormation build with? |
+| `AWS_DEFAULT_REGION` | `us-east-1` | Which region? |
+
+| Option | Setting | Why |
+|---|---|---|
+| Visibility | Visible | Not secrets, so no masking needed |
+| Protect variable | ✅ | Only pipelines on protected branches (`main`) can read them |
+| Expand variable reference | ⬜ | Values contain no `$` |
+
+**4b. Deploy job** in `.gitlab-ci.yml`: a reusable hidden template `.cfn-deploy` plus a small job per stack.
+
+```yaml
+deploy:network:dev:
+  extends: .cfn-deploy
+  resource_group: pfp-dev-network
+  environment:
+    name: dev
+  variables:
+    STACK_NAME: pfp-dev-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/dev/network.json
+```
+
+What `.cfn-deploy` does:
+
+```
+before_script  1. OIDC login: write GitLab's ID token to a file; the AWS CLI sees
+                  AWS_ROLE_ARN + AWS_WEB_IDENTITY_TOKEN_FILE and assumes the deploy
+                  role automatically (temporary credentials, max 1 hour)
+               → prints "Logged in to AWS as: ...assumed-role/pfp-gitlab-infra-deploy-role/..."
+script         2. Plan:   create-change-set (CREATE for a new stack, UPDATE otherwise)
+                          --role-arn $CFN_EXECUTION_ROLE_ARN   (the "builder")
+                          no changes → "already up to date", job succeeds
+               3. Show:   table of planned changes in the job log
+               4. Apply:  execute-change-set, wait until complete
+               5. Result: table of stack outputs
+```
+
+### Why
+| Decision | Reason |
+|---|---|
+| Variables instead of values in code | No account ID in Git history; the same repository works for any account; values change without a code change |
+| Protected variables | Feature-branch pipelines cannot even read the role ARN (defence in depth on top of the trust policy) |
+| Reusable `.cfn-deploy` template | A new stack or environment is a 6-line job; deploy logic lives in one place |
+| `rules: main only` | Merge request and feature-branch pipelines validate but never deploy |
+| Explicit change set, plan printed | Audit trail of exactly what changed, in every job log |
+| `resource_group` | Two pipelines can never deploy the same stack at once |
+| `interruptible: false` | A newer pipeline never cancels a deployment half-way |
+| `environment: dev` | GitLab records deployment history under Operate → Environments |
+| `amazon/aws-cli` image | Official image, nothing extra to install |
+
+### How
+1. Add the 3 variables in GitLab (Protected ✅).
+2. Add `.cfn-deploy` and `deploy:network:dev` to `.gitlab-ci.yml` on a feature branch.
+3. Validate locally: yamllint, YAML structure, `bash -n` on the deploy script.
+4. Merge request (validation only), then merge.
+
+Adding another stack later, for example sit:
+
+```yaml
+deploy:network:sit:
+  extends: .cfn-deploy
+  variables:
+    STACK_NAME: pfp-sit-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/sit/network.json
+```
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| No stored AWS keys | OIDC only; credentials last at most one hour |
+| Reusable | One deploy template for every product and environment |
+| Reviewable | Every infrastructure change goes through a merge request |
+| Auditable | Change set table and outputs in every job log, plus GitLab environment history and CloudTrail |
+| Safe | Main-only, one deployment at a time, never interrupted |
+
+### Common problems
+| Message in the job log | Cause | Fix |
+|---|---|---|
+| `Not authorized to perform sts:AssumeRoleWithWebIdentity` | Trust policy does not match (project path, branch, audience) | Check `gitlab.com:sub` / `aud` in the bootstrap stack and `aud` in `id_tokens` |
+| `You must specify a region` | `AWS_DEFAULT_REGION` missing or not available | Add the variable; it is Protected, so it only exists on `main` |
+| Job does not appear in the pipeline | Pipeline is not on `main` | Expected: deploy runs only after merge |
+| `AccessDenied ... iam:PassRole` | Wrong `CFN_EXECUTION_ROLE_ARN` | Compare with the bootstrap stack output |
+| `AccessDenied` for an `ec2:` or `ssm:` action during creation | Execution role lacks a permission the template needs | Add the permission to the execution role in the bootstrap template and redeploy the bootstrap |
+| Stack `ROLLBACK_COMPLETE` | First creation failed | Read stack events, fix, delete the stack, then rerun the job |
+
+### Interview answer
+> "The pipeline has a reusable `.cfn-deploy` template. Each deploy job only names the stack, template and parameter file. On main, the job logs into AWS with OIDC using protected CI/CD variables for the role ARNs, creates a change set with a dedicated execution role, prints the plan, executes it and prints the outputs. It's restricted to main, uses a resource group so deployments never overlap, and is never interrupted."
+
+---
+
+## Step 5: Deploy the network product to dev through the pipeline
+
+### What
+The first real deployment by the pipeline: merge to `main` → `deploy:network:dev` creates stack `pfp-dev-network` in `us-east-1`.
+
+### Why
+Proves the whole chain works end to end: Git → merge request → pipeline → OIDC → CloudFormation → AWS, with nobody running a deploy command by hand.
+
+### How
+1. Merge the deploy job merge request.
+2. GitLab → Build → Pipelines → the `main` pipeline → job `deploy:network:dev`. The log shows:
+   - `Logged in to AWS as: arn:aws:sts::<account>:assumed-role/pfp-gitlab-infra-deploy-role/gitlab-...`
+   - `Current stack status: NONE` → `Creating CREATE change set`
+   - the planned changes table (all `Add`)
+   - the outputs table
+3. Verify in AWS (read-only):
+
+```powershell
+aws cloudformation describe-stacks --stack-name pfp-dev-network --region us-east-1 `
+  --query "Stacks[0].{Status:StackStatus,RoleARN:RoleARN,Tags:Tags}"
+aws ec2 describe-vpcs --region us-east-1 --filters Name=tag:Name,Values=pfp-dev-vpc
+aws ssm get-parameters-by-path --path /pfp/dev/network --region us-east-1
+```
+
+Result:
+
+| Check | Result |
+|---|---|
+| Stack `pfp-dev-network` | `CREATE_COMPLETE` in about 30 seconds |
+| Who deployed | Tag `DeployedBy: gitlab-ci`; built with `pfp-cfn-execution-role` |
+| Resources | 22, all `CREATE_COMPLETE` |
+| VPC | `pfp-dev-vpc`, `10.10.0.0/16`, available |
+| Subnets | public-a `10.10.0.0/24`, public-b `10.10.1.0/24`, private-a `10.10.10.0/24`, private-b `10.10.11.0/24` in us-east-1a and us-east-1b; public IPs only on public subnets |
+| Gateway endpoints | S3 and DynamoDB |
+| SSM | 5 parameters under `/pfp/dev/network/` |
+| NAT gateways | 0 |
+| Cost | $0 per month |
+
+In the console: CloudFormation → Stacks → `pfp-dev-network`; VPC → Your VPCs → `pfp-dev-vpc` → **Resource map** tab for a diagram; Systems Manager → Parameter Store → `/pfp/dev/network/`. GitLab: Operate → Environments → dev shows the deployment history.
+
+Do **not** change resources in the console: CloudFormation would no longer match reality (**drift**). Every change goes through Git, a merge request and the pipeline.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Fully automated | Merge is the only action a person takes |
+| Traceable | Commit → pipeline → change set → stack events → resources |
+| Repeatable | The same job pattern deploys sit, preprod and prod with their parameter files |
+| Contract published | Later products read `/pfp/dev/network/*` from SSM instead of hard-coded IDs |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| Deploy job skipped or missing | Validation failed earlier in the pipeline | Fix the failing validate job first |
+| Change set fails with a permission error | Execution role missing an action | Extend the execution role in the bootstrap template |
+| "No changes" on rerun | Stack already matches | Expected; the job succeeds |
+| Console shows the VPC but values look wrong | Parameter file edited without merging, or console edits (drift) | Fix in Git; run drift detection on the stack |
+
+### Interview answer
+> "After merging, the main pipeline validated the change, then the deploy job authenticated with OIDC, created and printed a change set, and CloudFormation built 22 resources with the execution role: the VPC, two public and two private subnets across two AZs, route tables, free S3 and DynamoDB gateway endpoints and five SSM parameters. I verified the stack, its tags and the SSM outputs from the CLI. No NAT gateway, so it costs nothing."
+
+---
+
+## Concepts
+
+### Who deploys what
+
+Each tool deploys a different kind of thing. Helm cannot create AWS infrastructure, and CloudFormation does not install apps inside Kubernetes.
+
+| Tool | Deploys | Examples | Repository |
+|---|---|---|---|
+| **AWS CloudFormation** | AWS resources (the "building") | VPC, subnets, IAM roles, MSK, DynamoDB, Lambda functions, the EKS cluster itself | `cloudformation-infra` |
+| **AWS CLI** | New code into existing Lambda functions | `aws lambda update-function-code`, publish version, move alias | `payment-fraud-platform` |
+| **Helm** | Applications inside a Kubernetes cluster (the "furniture") | Portal pods, service, config inside EKS | `risk-analytics-portal` |
+
+Order on a new environment:
+
+```
+1. CloudFormation → network (VPC)                     cloudformation-infra
+2. CloudFormation → platform, data, streaming
+3. CloudFormation → containers (EKS cluster, ECR)     the cluster now exists
+4. AWS CLI        → Lambda code                       payment-fraud-platform
+5. Helm           → portal app into EKS               risk-analytics-portal
+```
+
+> Analogy: CloudFormation builds the house; Helm moves the furniture in. You cannot move furniture into a house that has not been built.
+
+### Deployment tools vs authentication
+
+| | What it is | Answers |
+|---|---|---|
+| CloudFormation, AWS CLI, Helm | **Tools** that deploy | "How do I create or update this?" |
+| GitLab OIDC | **Authentication** | "Is this pipeline allowed into the AWS account, and as which role?" |
+
+Every pipeline that touches AWS needs OIDC, whichever tool it uses. Helm needs it too: the job uses OIDC credentials to push the image to ECR and to get access to EKS (`aws eks update-kubeconfig`, allowed by an EKS access entry) before running `helm upgrade`.
+
+> Analogy: the tools are what a worker carries; OIDC is the ID badge that lets the worker into the building.
+
+The **OIDC provider** for `gitlab.com` is created once per AWS account and shared. **Each repository gets its own role** with only the permissions it needs:
+
+| Role | Repository | Can |
+|---|---|---|
+| `<ProjectName>-gitlab-infra-deploy-role` | `cloudformation-infra` | Drive CloudFormation, pass the execution role |
+| backend deploy role (later) | `payment-fraud-platform` | Push its images to ECR, update its Lambda functions |
+| portal deploy role (later) | `risk-analytics-portal` | Push its image to ECR, deploy to its EKS namespace with Helm |
+
+### How CloudFormation is deployed
+
+**Bootstrap (once, by a person):**
+
+```
+Your computer (your AWS credentials)
+   │  aws cloudformation deploy --template-file bootstrap/gitlab-oidc.yaml ...
+   ▼
+CloudFormation ──creates──► OIDC provider + deploy role + execution role
+```
+
+**Everything else (by the pipeline, on every merge to main):**
+
+```
+① Merge to main
+② GitLab issues an ID token: "I am <group>/cloudformation-infra, branch main"
+③ Job calls STS AssumeRoleWithWebIdentity for the deploy role
+   → AWS checks the trust policy (project ✓ branch ✓) → temporary credentials (1 hour)
+④ Job runs: aws cloudformation deploy
+     --template-file        products/network/template.yaml
+     --stack-name           pfp-dev-network
+     --parameter-overrides  file://environments/dev/network.json
+     --role-arn             <execution role>
+⑤ CloudFormation creates a change set (the plan: add / modify / delete)
+⑥ CloudFormation assumes the execution role and builds the resources
+⑦ Stack reaches CREATE_COMPLETE; outputs are written to SSM (/pfp/dev/network/*)
+```
+
+| Step | Actor | Uses |
+|---|---|---|
+| Prove identity | GitLab | OIDC ID token (`id_tokens` in `.gitlab-ci.yml`) |
+| Get AWS access | GitLab job | Deploy role ("manager") |
+| Request a deployment | GitLab job | AWS CLI + template + parameter file |
+| Build the resources | CloudFormation | Execution role ("builder") |
+
+The GitLab job never creates a resource itself; it only asks CloudFormation, which builds with its own role.
+
+### Change sets: preview before applying
+
+A **change set** is CloudFormation's plan: which resources it will add, modify or delete. Reviewing it before applying is how teams avoid surprises, for example an unexpected replacement of a database.
+
+```powershell
+# Create the plan only
+aws cloudformation deploy ... --no-execute-changeset
+# Review it
+aws cloudformation describe-change-set --change-set-name <name> --stack-name <stack>
+# Apply it
+aws cloudformation execute-change-set --change-set-name <name> --stack-name <stack>
+```
+
+### The project prefix (`pfp`)
+
+`pfp` stands for **Payment Fraud Platform**. It is the value of the `ProjectName` parameter (default `pfp`) and appears in every name, so it is clear which project a resource belongs to.
+
+| Where | Example |
+|---|---|
+| Stack names | `pfp-dev-network`, `pfp-bootstrap-gitlab-oidc` |
+| Resource names | `pfp-dev-vpc`, `pfp-dev-private-a` |
+| IAM roles | `pfp-gitlab-infra-deploy-role`, `pfp-cfn-execution-role` |
+| SSM paths | `/pfp/dev/network/vpc-id` |
+| Tags | `Project: pfp` |
+
+Because it is a parameter and not hard-coded, another project can reuse the same templates with its own prefix, for example `ProjectName: fdp` gives `fdp-dev-network` and `/fdp/dev/network/...`. Short prefixes also help with AWS name length limits (IAM role names: 64 characters) and make filtering in the console easy.
+
+### Ways to deploy CloudFormation
+
+| # | Method | How it works | Typical use |
+|---|---|---|---|
+| 1 | AWS Console | Upload a template, fill in parameters, click Create | Learning and one-off tests; not repeatable, no review |
+| 2 | **AWS CLI** | `aws cloudformation deploy`, `create-stack`, change sets | Scripts and one-time setups. **Used for the bootstrap** |
+| 3 | **CI/CD pipeline running the CLI** | GitLab CI, GitHub Actions, Jenkins, Azure DevOps | **Used for everything else** (GitLab + OIDC) |
+| 4 | AWS CodePipeline | AWS's own pipeline with a CloudFormation deploy action | AWS-only teams without GitLab or Jenkins |
+| 5 | CloudFormation Git sync | AWS watches a Git repository (GitHub, GitLab, Bitbucket) and updates the stack when the file changes | Simple GitOps without a full pipeline; fewer checks |
+| 6 | StackSets | One template to many accounts and regions at once | Organizations with many accounts (e.g. logging or guardrails everywhere) |
+| 7 | AWS Service Catalog | Templates published as approved products that teams launch themselves | Self-service for many teams |
+| 8 | Tools that generate CloudFormation | AWS CDK (Python, TypeScript...), AWS SAM (serverless shorthand) | Teams preferring code over YAML; SAM for Lambda |
+| 9 | Helper tools | Rain, Sceptre and similar wrappers | Teams managing many stacks with dependencies |
+
+In banks, application and platform teams most often use **#3 (CI/CD pipeline)**; central cloud teams use **#6 StackSets** and **#7 Service Catalog** across many accounts.
+
+### Why this project does not use StackSets or Service Catalog (yet)
+
+**StackSets** push the same template to many accounts and regions.
+
+| StackSets is built for | This project |
+|---|---|
+| Many AWS accounts in an AWS Organization | One account |
+| Many regions at once | One region (`us-east-1`) |
+| The same settings everywhere | Different settings per environment (dev `10.10.x`, prod `10.40.x`), each deployed at a different time with its own approval |
+
+It also needs an administration role, execution roles in each target account, and usually AWS Organizations. **When it would fit:** with a separate AWS account per environment (the bank setup), StackSets could roll out the bootstrap (OIDC provider + roles) to every account at once.
+
+**Service Catalog** lets other teams launch approved infrastructure themselves from a menu.
+
+| Service Catalog is built for | This project |
+|---|---|
+| Many teams that should not write CloudFormation | One team writing the templates |
+| Self-service: "click to get an approved VPC" | Changes go through merge requests and the pipeline, which already give review and control |
+| Portfolios, access controls, launch roles | Extra setup with no benefit for one team |
+
+The repository already follows the catalog idea: `products/<name>/template.yaml` plus `metadata.yaml`. **When it would fit:** if other teams (for example `financial-data-platform`) want to use these products without writing CloudFormation, the products can be published to Service Catalog, and `metadata.yaml` maps across naturally.
+
+| Tool | Use when | Here now | Possible later |
+|---|---|---|---|
+| StackSets | Same template to many accounts or regions | No: one account and region, different settings per environment | Roll out the bootstrap to per-environment accounts |
+| Service Catalog | Self-service for many teams | No: one team, merge request workflow | If other teams consume the products |
+| GitLab pipeline | Reviewed, tested, approved deployments per environment | **Yes** | Remains the main method |
+
+---
+
+## Interview questions
+
+**Q1. How does your pipeline authenticate to AWS without storing keys?**
+> With OIDC. GitLab issues each job a short-lived signed ID token. An IAM OIDC provider in the account trusts gitlab.com, and the deploy role's trust policy accepts tokens only from our project on the main branch. The job exchanges the token for one-hour credentials with `AssumeRoleWithWebIdentity`. Nothing long-lived is stored, and every assumption is in CloudTrail.
+
+**Q2. What is a bootstrap stack and why is it deployed manually?**
+> It creates the pipeline's own access: the OIDC provider and deploy roles. The pipeline cannot create its own access, so a person deploys this one small stack once, still as CloudFormation so it is versioned, reviewed and repeatable. Everything after that is deployed by the pipeline.
+
+**Q3. Why use two roles (deploy role and execution role)?**
+> Separation of duties. The deploy role can only drive CloudFormation and pass one specific execution role to it; it cannot create resources directly. The execution role can only be assumed by CloudFormation. A compromised pipeline job can therefore only run CloudFormation, which is visible and logged, and the execution role's permissions are least-privilege per product.
+
+**Q4. What is the difference between CloudFormation and Helm?**
+> CloudFormation provisions AWS resources such as VPCs, IAM roles, MSK and the EKS cluster. Helm installs and upgrades applications inside a Kubernetes cluster. In our setup CloudFormation builds EKS and Helm deploys the portal into it, from separate repositories.
+
+**Q5. Does Helm need AWS credentials?**
+> Yes. Helm talks to Kubernetes, but on EKS the job first needs AWS credentials, through OIDC, to push the image to ECR and to get cluster access via `aws eks update-kubeconfig` and an EKS access entry. Each repository has its own least-privilege role.
+
+**Q6. What is a trust policy versus a permissions policy?**
+> The trust policy says **who** may assume a role, for example only our GitLab project on main. The permissions policy says **what** the role can do once assumed, for example only CloudFormation actions on our stacks.
+
+**Q7. What does `CAPABILITY_NAMED_IAM` mean?**
+> CloudFormation requires explicit acknowledgement when a template creates IAM resources with custom names, because they grant permissions. Without the flag the deployment is refused.
+
+**Q8. What is a change set and why use one?**
+> It is CloudFormation's preview of what a deployment will add, modify or delete. We review it before executing, and in production the pipeline pauses for approval after creating it, so replacements or deletions are never a surprise.
+
+**Q9. Where do you keep configuration, outputs and secrets?**
+> Values we choose, such as CIDRs, live in Git as per-environment parameter files and go through merge requests. Values AWS generates, such as VPC and subnet IDs, are published to SSM Parameter Store for other stacks and pipelines. Real secrets go in Secrets Manager. Most components need no secrets at all because they use IAM roles.
+
+**Q10. How do you make one template work for many environments and projects?**
+> Templates contain no hard-coded values: environment, project name, CIDRs and options are parameters, and each environment has its own parameter file. Names follow `<project>-<env>-<product>`, and outputs go to `/<project>/<env>/<product>/` in SSM, so another project can reuse the same product with its own parameters.
+
+**Q11. How are your CloudFormation templates deployed?**
+> By the GitLab pipeline. Merge requests run validation only. When a change is merged to main, the job authenticates to AWS with OIDC, creates a change set, logs the plan, and executes it with a dedicated CloudFormation execution role. The only manual deployment was the one-time bootstrap that gives the pipeline its access.
+
+**Q12. What ways are there to deploy CloudFormation, and why did you choose yours?**
+> The console, the CLI, any CI/CD tool, CodePipeline, Git sync, StackSets for multi-account rollouts, and Service Catalog for self-service; CDK and SAM generate CloudFormation too. We use the CLI once for the bootstrap and GitLab CI with OIDC for everything else, because it gives review, validation, change set previews and approvals without stored credentials.
+
+**Q13. Why not StackSets or Service Catalog?**
+> We have one account and one region, and each environment needs different parameters and its own approval, which a per-environment pipeline handles well. StackSets fit pushing the same template across many accounts; in a multi-account setup I would use them to roll out the OIDC bootstrap to every account. Service Catalog fits self-service for many teams; our products and metadata are already catalog-ready if other teams need to consume them.
+
+**Q14. What does your naming prefix mean and why is it a parameter?**
+> `pfp` is our project prefix, Payment Fraud Platform. It is the `ProjectName` parameter, used in stack, resource and role names, SSM paths and tags. Keeping it a parameter means another project can deploy the same templates with its own prefix without changing any code.
