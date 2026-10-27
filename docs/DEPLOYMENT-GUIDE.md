@@ -7,18 +7,21 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | AWS region | `us-east-1` (N. Virginia) |
 | Environments | dev, sit, preprod, prod |
 | Deployment tool | AWS CloudFormation, run by GitLab CI/CD |
+| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once), `pfp-dev-network` (by the pipeline) |
 
 ## Progress
 
 | # | Step | Status |
 |---|---|---|
 | 1 | Check that your computer can talk to AWS | ✅ Done |
-| 2 | Write the bootstrap template (GitLab OIDC provider + deploy role) | ✅ Done |
+| 2 | Write the bootstrap template (GitLab OIDC provider + deploy and execution roles) | ✅ Done |
 | 3 | Deploy the bootstrap stack once, from your computer | ✅ Done |
 | 4 | Add the deploy job to the pipeline (CI/CD variables + `.cfn-deploy`) | ✅ Done |
 | 5 | Deploy the network product to dev through the pipeline | ✅ Done |
 | 6 | Protect existing resources (automatic rollback + pipeline safety check) | ✅ Done |
-| 7 | Next infrastructure product (`platform`) | ⏳ Planned |
+| 7 | Promote the network to sit (automatic after dev) | ⏳ Next |
+| 8 | Promote the network to preprod and prod with manual approval | Planned |
+| 9 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
 
@@ -78,7 +81,7 @@ Example output:
 
 ---
 
-## Step 2: Write the bootstrap template (GitLab OIDC provider + deploy role)
+## Step 2: Write the bootstrap template (GitLab OIDC provider + deploy and execution roles)
 
 ### What
 A small CloudFormation template, [`bootstrap/gitlab-oidc.yaml`](../bootstrap/gitlab-oidc.yaml), that creates three things:
@@ -145,7 +148,7 @@ The pipeline should deploy everything automatically, but to do that it needs per
 
 "Everything as code" includes the setup that makes the automation work.
 
-### How the pipeline will use it (Step 4)
+### How the pipeline uses it (from Step 4)
 ```
 1. A pipeline job starts on main
 2. GitLab gives the job a short-lived identity token: "I am project cloudformation-infra, branch main"
@@ -345,7 +348,10 @@ script         2. Plan:   create-change-set (CREATE for a new stack, UPDATE othe
                           --role-arn $CFN_EXECUTION_ROLE_ARN   (the "builder")
                           no changes → "already up to date", job succeeds
                3. Show:   table of planned changes in the job log
+               3b. Check: stop if anything would be replaced or removed,
+                          unless ALLOW_DESTRUCTIVE_CHANGES=true (added in Step 6)
                4. Apply:  execute-change-set, wait until complete
+                          (a failure rolls back automatically)
                5. Result: table of stack outputs
 ```
 
@@ -397,6 +403,7 @@ deploy:network:sit:
 | `AccessDenied ... iam:PassRole` | Wrong `CFN_EXECUTION_ROLE_ARN` | Compare with the bootstrap stack output |
 | `AccessDenied` for an `ec2:` or `ssm:` action during creation | Execution role lacks a permission the template needs | Add the permission to the execution role in the bootstrap template and redeploy the bootstrap |
 | Stack `ROLLBACK_COMPLETE` | First creation failed | Read stack events, fix, delete the stack, then rerun the job |
+| `Stopped without applying ... REPLACES or REMOVES existing resources` | The safety check found a replacement or removal | See Step 6: fix the template, or approve with `ALLOW_DESTRUCTIVE_CHANGES=true` |
 
 ### Interview answer
 > "The pipeline has a reusable `.cfn-deploy` template. Each deploy job only names the stack, template and parameter file. On main, the job logs into AWS with OIDC using protected CI/CD variables for the role ARNs, creates a change set with a dedicated execution role, prints the plan, executes it and prints the outputs. It's restricted to main, uses a resource group so deployments never overlap, and is never interrupted."
@@ -626,14 +633,16 @@ CloudFormation ──creates──► OIDC provider + deploy role + execution ro
 ② GitLab issues an ID token: "I am <group>/cloudformation-infra, branch main"
 ③ Job calls STS AssumeRoleWithWebIdentity for the deploy role
    → AWS checks the trust policy (project ✓ branch ✓) → temporary credentials (1 hour)
-④ Job runs: aws cloudformation deploy
-     --template-file        products/network/template.yaml
-     --stack-name           pfp-dev-network
-     --parameter-overrides  file://environments/dev/network.json
-     --role-arn             <execution role>
-⑤ CloudFormation creates a change set (the plan: add / modify / delete)
-⑥ CloudFormation assumes the execution role and builds the resources
-⑦ Stack reaches CREATE_COMPLETE; outputs are written to SSM (/pfp/dev/network/*)
+④ Job runs: aws cloudformation create-change-set
+     --stack-name     pfp-dev-network
+     --template-body  file://products/network/template.yaml
+     --parameters     file://environments/dev/network.json
+     --role-arn       <execution role>
+⑤ CloudFormation builds the change set (the plan: add / modify / remove); the job prints it
+⑥ Safety check: stop if anything would be replaced or removed (unless approved)
+⑦ Job runs execute-change-set; CloudFormation assumes the execution role and builds
+⑧ Stack reaches CREATE_COMPLETE / UPDATE_COMPLETE (or rolls back automatically);
+   outputs are written to SSM (/pfp/dev/network/*)
 ```
 
 | Step | Actor | Uses |
@@ -742,7 +751,7 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 > CloudFormation requires explicit acknowledgement when a template creates IAM resources with custom names, because they grant permissions. Without the flag the deployment is refused.
 
 **Q8. What is a change set and why use one?**
-> It is CloudFormation's preview of what a deployment will add, modify or delete. We review it before executing, and in production the pipeline pauses for approval after creating it, so replacements or deletions are never a surprise.
+> It is CloudFormation's preview of what a deployment will add, modify or delete. Our pipeline creates one for every deployment, prints it in the job log, and stops automatically if it would replace or remove anything. For preprod and prod we are adding a manual approval after the change set is created.
 
 **Q9. Where do you keep configuration, outputs and secrets?**
 > Values we choose, such as CIDRs, live in Git as per-environment parameter files and go through merge requests. Values AWS generates, such as VPC and subnet IDs, are published to SSM Parameter Store for other stacks and pipelines. Real secrets go in Secrets Manager. Most components need no secrets at all because they use IAM roles.
@@ -751,7 +760,7 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 > Templates contain no hard-coded values: environment, project name, CIDRs and options are parameters, and each environment has its own parameter file. Names follow `<project>-<env>-<product>`, and outputs go to `/<project>/<env>/<product>/` in SSM, so another project can reuse the same product with its own parameters.
 
 **Q11. How are your CloudFormation templates deployed?**
-> By the GitLab pipeline. Merge requests run validation only. When a change is merged to main, the job authenticates to AWS with OIDC, creates a change set, logs the plan, and executes it with a dedicated CloudFormation execution role. The only manual deployment was the one-time bootstrap that gives the pipeline its access.
+> By the GitLab pipeline. Merge requests run validation only. When a change is merged to main, the job authenticates to AWS with OIDC, creates a change set, logs the plan, stops if anything would be replaced or removed, and otherwise executes it with a dedicated CloudFormation execution role. The only manual deployment was the one-time bootstrap that gives the pipeline its access.
 
 **Q12. What ways are there to deploy CloudFormation, and why did you choose yours?**
 > The console, the CLI, any CI/CD tool, CodePipeline, Git sync, StackSets for multi-account rollouts, and Service Catalog for self-service; CDK and SAM generate CloudFormation too. We use the CLI once for the bootstrap and GitLab CI with OIDC for everything else, because it gives review, validation, change set previews and approvals without stored credentials.
