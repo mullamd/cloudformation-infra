@@ -17,7 +17,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 3 | Deploy the bootstrap stack once, from your computer | ✅ Done |
 | 4 | Add the deploy job to the pipeline (CI/CD variables + `.cfn-deploy`) | ✅ Done |
 | 5 | Deploy the network product to dev through the pipeline | ✅ Done |
-| 6 | Next infrastructure product (`platform`) | ⏳ Planned |
+| 6 | Protect existing resources (automatic rollback + pipeline safety check) | ✅ Done |
+| 7 | Next infrastructure product (`platform`) | ⏳ Planned |
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
 
@@ -465,6 +466,105 @@ Do **not** change resources in the console: CloudFormation would no longer match
 
 ---
 
+## Step 6: Protect existing resources
+
+### What
+Make sure a deployment never leaves things broken and never destroys existing resources by accident:
+
+1. **Automatic rollback** (CloudFormation default): a failed update returns the stack to its last working state.
+2. **Pipeline safety check** (added to `.cfn-deploy`): if the change set **replaces** or **removes** an existing resource, the job stops before applying, unless a person explicitly allows it.
+
+### Why
+| Risk | Protected by |
+|---|---|
+| A deployment fails half-way | Automatic rollback: all-or-nothing |
+| A change forces a resource to be recreated (for example a subnet CIDR change) | Safety check stops the job; replacement only happens after explicit approval |
+| A resource is deleted because it was removed from the template | Safety check stops the job |
+| A successful but unintended change | Change set printed in every job log, plus the safety check |
+
+### How CloudFormation protects you by default
+
+**Updates are all-or-nothing:**
+
+```
+Stack working (CREATE_COMPLETE / UPDATE_COMPLETE)
+   │  pipeline deploys a change
+   ▼
+UPDATE_IN_PROGRESS
+   ├── every change succeeds ──► UPDATE_COMPLETE              new version live
+   └── any change fails ───────► UPDATE_ROLLBACK_IN_PROGRESS
+                                 └► UPDATE_ROLLBACK_COMPLETE  old version still working
+```
+
+**Replacement is create-first, delete-last:**
+
+```
+1. Create the NEW resource            (old one still running)
+2. Update everything that refers to it
+3. Only after the WHOLE update succeeds → cleanup phase → delete the OLD resource
+   If anything fails before step 3     → delete the new one, keep the old one
+```
+
+So existing resources remain until the new deployment has fully succeeded. The pipeline never uses `--disable-rollback`, which would leave a failed update half-applied.
+
+**Exception:** if the very first creation of a stack fails, there is nothing to roll back to; the stack ends in `ROLLBACK_COMPLETE` with no resources. Fix the cause, delete the empty stack, and run the job again.
+
+### How the pipeline safety check works
+
+After creating and printing the change set, `.cfn-deploy` looks for risky changes:
+
+```bash
+aws cloudformation describe-change-set ... \
+  --query "Changes[?ResourceChange.Action=='Remove' || ResourceChange.Replacement=='True' || ResourceChange.Replacement=='Conditional'].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]"
+```
+
+| Change set contains | Meaning | Pipeline |
+|---|---|---|
+| Only `Add` | New resources | Applies |
+| `Modify` with `Replacement: False` | Updated in place | Applies |
+| `Modify` with `Replacement: True` | New resource created, old one deleted | **Stops** |
+| `Modify` with `Replacement: Conditional` | May be replaced, depending on values | **Stops** |
+| `Remove` | Resource deleted | **Stops** |
+
+When it stops, the log shows the risky resources, the change set is deleted, the job fails, and **nothing in AWS changes**:
+
+```
+WARNING: this change set REPLACES or REMOVES existing resources:
+Modify  PrivateSubnetA  AWS::EC2::Subnet  True
+Stopped without applying. Existing resources are unchanged.
+```
+
+**To approve an intended replacement or removal:** GitLab → Build → Pipelines → **Run pipeline** → branch `main` → add variable `ALLOW_DESTRUCTIVE_CHANGES` = `true` → Run. The job log records who approved it. Only people allowed to run pipelines on the protected `main` branch can do this.
+
+### More safeguards, added when they are needed
+| Safeguard | What it does | When |
+|---|---|---|
+| `DeletionPolicy: Retain` / `UpdateReplacePolicy: Retain` | The old resource is kept, not destroyed, even if CloudFormation replaces or deletes it | `data` product (DynamoDB, S3) |
+| Stack policy | AWS refuses to replace or delete chosen resources unless the policy is deliberately changed | preprod and prod |
+| Termination protection | The whole stack cannot be deleted by accident | preprod and prod |
+| Rollback triggers | After an update, CloudFormation watches CloudWatch alarms and rolls back if one fires | When applications exist to monitor |
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| No half-finished deployments | All-or-nothing updates with automatic rollback |
+| No accidental data or network loss | Replacements and deletions need explicit approval |
+| Approval is recorded | The log shows who set `ALLOW_DESTRUCTIVE_CHANGES` |
+| Zero cost | Uses CloudFormation features and one extra CLI call |
+
+### Common problems
+| Situation | Meaning | What to do |
+|---|---|---|
+| Job stops with "REPLACES or REMOVES existing resources" | The plan would recreate or delete something | Check whether it is intended. If not, fix the template. If it is, run the pipeline with `ALLOW_DESTRUCTIVE_CHANGES=true` |
+| Stack `UPDATE_ROLLBACK_COMPLETE` | An update failed and was rolled back; the old version is working | Read the first `UPDATE_FAILED` event, fix, deploy again |
+| Stack `UPDATE_ROLLBACK_FAILED` | Rollback itself failed (rare, e.g. a resource changed outside CloudFormation) | `aws cloudformation continue-update-rollback`, after fixing the cause |
+| Stack `ROLLBACK_COMPLETE` | The first creation failed | Delete the stack, fix, rerun |
+
+### Interview answer
+> "CloudFormation updates are all-or-nothing: if anything fails it rolls back automatically, and replaced resources are created first and only deleted in the cleanup phase after the whole update succeeds, so existing resources stay until the new deployment works. On top of that, our pipeline inspects every change set and stops before applying if anything would be replaced or removed. A person has to rerun it with an explicit approval variable, which is logged. For stateful resources we add Retain policies, and in preprod and prod stack policies and termination protection."
+
+---
+
 ## Concepts
 
 ### Who deploys what
@@ -661,3 +761,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q14. What does your naming prefix mean and why is it a parameter?**
 > `pfp` is our project prefix, Payment Fraud Platform. It is the `ProjectName` parameter, used in stack, resource and role names, SSM paths and tags. Keeping it a parameter means another project can deploy the same templates with its own prefix without changing any code.
+
+**Q15. What happens if a CloudFormation deployment fails half-way?**
+> Updates are all-or-nothing. CloudFormation rolls back automatically to the last working state, so the stack ends in `UPDATE_ROLLBACK_COMPLETE` with the old version still running. We never use `--disable-rollback`.
+
+**Q16. If a resource has to be replaced, is there a moment when it does not exist?**
+> No. CloudFormation creates the new resource first, updates references, and deletes the old one only in the cleanup phase after the whole update succeeds. If anything fails before that, it deletes the new one and keeps the old one.
+
+**Q17. How do you prevent accidental replacement or deletion of resources?**
+> The pipeline checks every change set and stops before applying if any resource would be replaced (`Replacement: True` or `Conditional`) or removed. Someone with rights on the protected main branch must rerun it with `ALLOW_DESTRUCTIVE_CHANGES=true`, which is logged. For data we use `DeletionPolicy` and `UpdateReplacePolicy: Retain`, and for preprod and prod stack policies and termination protection.

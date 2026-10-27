@@ -2,9 +2,10 @@
 #
 # validate: every template and parameter file, on every merge request and on main.
 # deploy:   from main only, with GitLab OIDC (no stored AWS keys). Each deploy creates a
-#           change set, prints the plan, then executes it with the CloudFormation
-#           execution role. Starts with network -> dev; more products and environments
-#           reuse the .cfn-deploy template below.
+#           change set, prints the plan, stops if the plan replaces or removes existing
+#           resources (unless ALLOW_DESTRUCTIVE_CHANGES=true), then executes it with the
+#           CloudFormation execution role. Starts with network -> dev; more products and
+#           environments reuse the .cfn-deploy template below.
 #
 # Required CI/CD variables (Settings -> CI/CD -> Variables, all "Protected"):
 #   AWS_ROLE_ARN            deploy role from the bootstrap stack
@@ -149,7 +150,28 @@ validate:parameters:
         --query "Changes[].ResourceChange.{Action:Action,Resource:LogicalResourceId,Type:ResourceType,Replacement:Replacement}" \
         --output table
 
+      # 3b. Safety check: never replace or delete existing resources without approval.
+      #     Replacement "True" or "Conditional" means CloudFormation creates a new resource
+      #     and deletes the old one; "Remove" deletes a resource.
+      RISKY=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET" \
+        --query "Changes[?ResourceChange.Action=='Remove' || ResourceChange.Replacement=='True' || ResourceChange.Replacement=='Conditional'].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]" \
+        --output text)
+      if [ -n "$RISKY" ] && [ "$RISKY" != "None" ]; then
+        echo "WARNING: this change set REPLACES or REMOVES existing resources:"
+        echo "$RISKY"
+        if [ "${ALLOW_DESTRUCTIVE_CHANGES:-false}" != "true" ]; then
+          echo "Stopped without applying. Existing resources are unchanged."
+          echo "If this is intended, run the pipeline on main again with the variable"
+          echo "ALLOW_DESTRUCTIVE_CHANGES=true (Build -> Pipelines -> Run pipeline)."
+          aws cloudformation delete-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+          exit 1
+        fi
+        echo "ALLOW_DESTRUCTIVE_CHANGES=true was set by $GITLAB_USER_LOGIN: applying."
+      fi
+
       # 4. Apply the plan and wait until CloudFormation finishes.
+      #    If anything fails, CloudFormation rolls back automatically to the last working
+      #    state; replaced resources are only deleted after the whole update succeeds.
       aws cloudformation execute-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
       if [ "$TYPE" = "CREATE" ]; then
         aws cloudformation wait stack-create-complete --stack-name "$STACK_NAME"
