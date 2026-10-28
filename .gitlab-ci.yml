@@ -193,3 +193,15 @@ deploy:network:dev:
     STACK_NAME: pfp-dev-network
     TEMPLATE_FILE: products/network/template.yaml
     PARAMETER_FILE: environments/dev/network.json
+
+# Promotion: sit runs only after dev succeeded. Same template, sit parameters.
+deploy:network:sit:
+  extends: .cfn-deploy
+  needs: ["deploy:network:dev"]
+  resource_group: pfp-sit-network
+  environment:
+    name: sit
+  variables:
+    STACK_NAME: pfp-sit-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/sit/network.json
