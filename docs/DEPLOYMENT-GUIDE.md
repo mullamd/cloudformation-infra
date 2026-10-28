@@ -7,7 +7,7 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | AWS region | `us-east-1` (N. Virginia) |
 | Environments | dev, sit, preprod, prod |
 | Deployment tool | AWS CloudFormation, run by GitLab CI/CD |
-| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once), `pfp-dev-network` (by the pipeline) |
+| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once); `pfp-dev-network`, `pfp-sit-network` (by the pipeline) |
 
 ## Progress
 
@@ -19,8 +19,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 4 | Add the deploy job to the pipeline (CI/CD variables + `.cfn-deploy`) | ✅ Done |
 | 5 | Deploy the network product to dev through the pipeline | ✅ Done |
 | 6 | Protect existing resources (automatic rollback + pipeline safety check) | ✅ Done |
-| 7 | Promote the network to sit (automatic after dev) | ⏳ Next |
-| 8 | Promote the network to preprod and prod with manual approval | Planned |
+| 7 | Promote the network to sit (automatic after dev) | ✅ Done |
+| 8 | Promote the network to preprod and prod with manual approval | ⏳ Next |
 | 9 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
@@ -572,6 +572,104 @@ Stopped without applying. Existing resources are unchanged.
 
 ---
 
+## Step 7: Promote the network to sit
+
+### What
+A second deploy job, `deploy:network:sit`, deploys the **same network template** with **sit's parameter file**, automatically, and only after dev has succeeded.
+
+```
+merge to main
+   │
+   ▼
+validate ──► deploy:network:dev ──(only if dev succeeded)──► deploy:network:sit
+              pfp-dev-network                                  pfp-sit-network
+              10.10.0.0/16                                     10.20.0.0/16
+              /pfp/dev/network/*                               /pfp/sit/network/*
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Proves reusability | One template + a different parameter file = a new environment, with no copied code |
+| Promotion order | Changes move through environments one at a time; if dev fails, sit is never touched |
+| Realistic | Banks never change every environment at once; each environment is a checkpoint |
+| Prepares Step 8 | preprod and prod use the same pattern, plus a manual approval |
+
+### How
+Twelve lines added to `.gitlab-ci.yml`:
+
+```yaml
+# Promotion: sit runs only after dev succeeded. Same template, sit parameters.
+deploy:network:sit:
+  extends: .cfn-deploy
+  needs: ["deploy:network:dev"]
+  resource_group: pfp-sit-network
+  environment:
+    name: sit
+  variables:
+    STACK_NAME: pfp-sit-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/sit/network.json
+```
+
+| Line | Purpose |
+|---|---|
+| `extends: .cfn-deploy` | Same OIDC login, change set, safety check and rollback as dev |
+| `needs: ["deploy:network:dev"]` | Waits for dev; if dev fails, sit is skipped |
+| `resource_group: pfp-sit-network` | Only one deployment of the sit stack at a time |
+| `environment: sit` | GitLab keeps a separate deployment history for sit |
+| `PARAMETER_FILE` | The only real difference from dev: sit's values |
+
+No new template and no bootstrap change: the execution role can already build networks.
+
+Checks before merging:
+
+```powershell
+cfn-lint products/network/template.yaml --parameter-files environments/sit/network.json
+aws ec2 describe-vpcs --region us-east-1 --query "Vpcs[].CidrBlock"   # 10.20.0.0/16 must be free
+```
+
+After merging, the `main` pipeline showed:
+
+```
+validate ✅ → deploy:network:dev ✅ "No changes" → deploy:network:sit ✅ created pfp-sit-network
+```
+
+Result:
+
+| Check | dev | sit |
+|---|---|---|
+| Stack | `pfp-dev-network`, unchanged | `pfp-sit-network`, `CREATE_COMPLETE` |
+| Resources | 22 | 22 |
+| VPC | `pfp-dev-vpc`, `10.10.0.0/16` | `pfp-sit-vpc`, `10.20.0.0/16` |
+| Subnets | `10.10.0/1/10/11.0/24` | `10.20.0/1/10/11.0/24`, us-east-1a and 1b |
+| SSM | `/pfp/dev/network/*` (5) | `/pfp/sit/network/*` (5) |
+| Built by | `pfp-cfn-execution-role`, tag `DeployedBy: gitlab-ci` | same |
+| NAT gateways / cost | 0 / $0 | 0 / $0 |
+
+GitLab → Operate → Environments now lists **dev** and **sit**, each with its own deployment history.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| No duplication | 12 lines of configuration, zero copied template code |
+| Safe order | sit can never get ahead of dev |
+| Independent environments | Separate stacks, VPCs, SSM paths, locks and histories |
+| Idempotent | Re-running changes nothing when nothing changed (dev reported "No changes") |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| sit job shows "skipped" | dev failed | Fix dev first; this is the intended behaviour |
+| `needs` error: job not found | The job named in `needs` does not exist in this pipeline (renamed, or different rules) | Keep both jobs' names and rules in sync |
+| Overlapping CIDR | Two environments share an address range | Keep the plan: dev 10.10, sit 10.20, preprod 10.30, prod 10.40 |
+| sit values wrong | Wrong parameter file referenced | Check `PARAMETER_FILE` points to `environments/sit/` |
+
+### Interview answer
+> "We promote infrastructure through environments in order. The sit job reuses the same deploy template and network template with sit's parameter file, and uses `needs` so it only runs after dev succeeds; if dev fails, sit is never touched. Each environment has its own stack, VPC range, SSM path, lock and GitLab environment history. Preprod and prod follow the same pattern with a manual approval."
+
+---
+
 ## Concepts
 
 ### Who deploys what
@@ -779,3 +877,6 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q17. How do you prevent accidental replacement or deletion of resources?**
 > The pipeline checks every change set and stops before applying if any resource would be replaced (`Replacement: True` or `Conditional`) or removed. Someone with rights on the protected main branch must rerun it with `ALLOW_DESTRUCTIVE_CHANGES=true`, which is logged. For data we use `DeletionPolicy` and `UpdateReplacePolicy: Retain`, and for preprod and prod stack policies and termination protection.
+
+**Q18. How do you promote infrastructure between environments?**
+> The same template is deployed to each environment with that environment's parameter file. In GitLab each environment is its own deploy job extending one shared deploy template; `needs` chains them so sit runs only after dev succeeds, and preprod and prod add a manual approval. Each environment has its own stack, non-overlapping VPC range, SSM path, resource group and deployment history.
