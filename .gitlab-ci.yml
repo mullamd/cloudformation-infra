@@ -211,8 +211,8 @@ validate:parameters:
       fi
       echo "Deleting stack $STACK_NAME (status $STATUS), requested by $GITLAB_USER_LOGIN"
       echo "Resources to be deleted:"
-      aws cloudformation list-stack-resources --stack-name "$STACK_NAME" \
-        --query "StackResourceSummaries[].{Resource:LogicalResourceId,Type:ResourceType}" --output table
+      aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
+        --query "StackResources[].{Resource:LogicalResourceId,Type:ResourceType}" --output table
       aws cloudformation delete-stack --stack-name "$STACK_NAME" --role-arn "$CFN_EXECUTION_ROLE_ARN"
       if ! aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"; then
         echo "Delete FAILED. Most recent failure reasons:"
