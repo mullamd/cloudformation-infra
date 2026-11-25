@@ -1,13 +1,13 @@
 # Deployment Guide: Step by Step
 
-How this repository goes from CloudFormation code to real AWS resources. One step at a time: each step explains **what** we do, **why**, **how**, the **advantages**, common problems, and how to explain it in an interview.
+How this repository goes from CloudFormation code to real AWS resources. One step at a time: each step explains **what** we do, **why**, **how**, the **advantages**, **other options** we could have used, common problems, and how to explain it in an interview.
 
 | | |
 |---|---|
 | AWS region | `us-east-1` (N. Virginia) |
 | Environments | dev, preprod, prod, created and deleted on demand to save cost (sit was removed in Step 8) |
 | Deployment tool | AWS CloudFormation, run by GitLab CI/CD |
-| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once); `pfp-dev-network` (by the pipeline); `pfp-sit-network` deleted by the pipeline on 2026-11-25 |
+| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once); `pfp-dev-network` (by the pipeline). Created and deleted by the pipeline on 2026-11-25: `pfp-preprod-network`, `pfp-prod-network` (Step 9 test); deleted: `pfp-sit-network` |
 
 ## Progress
 
@@ -21,8 +21,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 6 | Protect existing resources (automatic rollback + pipeline safety check) | ✅ Done |
 | 7 | Promote the network to sit (automatic after dev) | ✅ Done, later removed in Step 8 |
 | 8 | Remove an environment through the pipeline (sit) | ✅ Done |
-| 9 | preprod and prod deploy jobs with manual approval, plus destroy jobs for all environments | ⏳ Next |
-| 10 | Remove the NAT gateway option from the network product | Planned |
+| 9 | preprod and prod deploy jobs with manual approval, plus destroy jobs for all environments | ✅ Done |
+| 10 | Remove the NAT gateway option from the network product | ⏳ Next |
 | 11 | Bootstrap update: security group permissions for the execution role | Planned |
 | 12 | Interface VPC endpoints (instead of NAT), off by default | Planned |
 | 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
@@ -66,6 +66,14 @@ Example output:
 | Safe | STS only answers "who am I?"; it reads and changes nothing |
 | Free | No charge |
 | Works everywhere | Same command on a laptop, in a pipeline, or on a server |
+
+### Other options
+| Option | How it works | Used here? |
+|---|---|---|
+| **IAM user access keys** (`aws configure`) | Long-lived key pair stored on the laptop | **Yes**, simplest for a personal account. Never committed, rotate regularly |
+| IAM Identity Center (SSO) (`aws configure sso`) | Browser login, temporary credentials | Bank standard for people; worth switching to later |
+| AWS CloudShell | A browser terminal already logged in as you | Good for quick checks; no local files or VS Code |
+| Named profiles (`--profile`) | Several accounts or roles on one laptop | When there is more than one account |
 
 ### Common problems
 | Message | Meaning | Fix |
@@ -184,6 +192,15 @@ The pipeline's `validate:cloudformation` job lints `bootstrap/*.yaml` as well as
 | Auditable | Every role assumption is recorded in AWS CloudTrail |
 | Reproducible | The whole setup can be rebuilt from Git in minutes |
 
+### Other options
+| Option | How it works | Why not |
+|---|---|---|
+| Access keys stored as GitLab CI/CD variables | Pipeline uses an IAM user's long-lived keys | Keys can leak and must be rotated; OIDC needs no stored secret |
+| Self-hosted GitLab runner on EC2 with an instance role | The runner machine itself has AWS permissions | Costs money to run, and every job on that runner gets the permissions |
+| **GitLab OIDC + IAM roles** | Short-lived token exchanged for one-hour credentials | **Chosen** |
+| One role that both deploys and builds | Simpler: a single role with all permissions | No separation of duties; a pipeline job could create resources directly |
+| Terraform for the bootstrap | Same resources in HCL | Mixes tools; the rest of the repository is CloudFormation |
+
 ### Common problems (when deployed in Step 3)
 | Problem | Cause |
 |---|---|
@@ -292,6 +309,14 @@ Stack status lifecycle seen in this step: `REVIEW_IN_PROGRESS` → `CREATE_IN_PR
 | Verified | Reading the trust policy back from IAM proves the security conditions are exactly right |
 | Free | IAM roles and OIDC providers cost nothing |
 
+### Other options
+| Option | How it works | Why not (here) |
+|---|---|---|
+| AWS Console upload | Upload the template and click Create | No plan step, easy to type a wrong parameter |
+| `aws cloudformation deploy` | One command: creates and runs the change set | Applies without showing the plan first |
+| **Change set: create → review → execute** | Plan first, then apply | **Chosen**, same idea as the pipeline |
+| StackSets | Roll the bootstrap out to many accounts at once | One account only; would fit a multi-account setup |
+
 ### Common problems
 | Problem | Cause | Fix |
 |---|---|---|
@@ -398,6 +423,15 @@ deploy:network:sit:
 | Auditable | Change set table and outputs in every job log, plus GitLab environment history and CloudTrail |
 | Safe | Main-only, one deployment at a time, never interrupted |
 
+### Other options
+| Option | How it works | Why not |
+|---|---|---|
+| `aws cloudformation deploy` in the job | Single command, no explicit change set | Cannot print the plan or stop on replacements before applying |
+| **Explicit change set in a reusable job template** | Create, print, safety check, execute | **Chosen**: plan in the log and a safety stop |
+| AWS CodePipeline | AWS-native pipeline with a CloudFormation action | A second CI tool next to GitLab |
+| CloudFormation Git sync | AWS watches the repository and updates the stack | No lint, plan review or approval step |
+| Copy the script into every job | One long job per stack | Duplication; `extends: .cfn-deploy` keeps one copy |
+
 ### Common problems
 | Message in the job log | Cause | Fix |
 |---|---|---|
@@ -463,6 +497,14 @@ Do **not** change resources in the console: CloudFormation would no longer match
 | Traceable | Commit → pipeline → change set → stack events → resources |
 | Repeatable | The same job pattern deploys sit, preprod and prod with their parameter files |
 | Contract published | Later products read `/pfp/dev/network/*` from SSM instead of hard-coded IDs |
+
+### Other options
+| Option | How it works | Why not |
+|---|---|---|
+| Use the default VPC | Every account already has one | Public subnets only, no naming or CIDR plan, shared by everything |
+| Three Availability Zones | Subnets in 3 AZs | More resilient, more subnets; 2 AZs are enough here (EKS and MSK minimum) |
+| Private subnets only | No internet gateway at all | Possible later with endpoints; public subnets keep options open for load balancers |
+| NAT gateway for outbound internet | Private subnets reach the internet | About $33/month per NAT; being replaced by VPC endpoints (Steps 10–12) |
 
 ### Common problems
 | Problem | Cause | Fix |
@@ -547,6 +589,8 @@ Stopped without applying. Existing resources are unchanged.
 
 **To approve an intended replacement or removal:** GitLab → Build → Pipelines → **Run pipeline** → branch `main` → add variable `ALLOW_DESTRUCTIVE_CHANGES` = `true` → Run. The job log records who approved it. Only people allowed to run pipelines on the protected `main` branch can do this.
 
+> **Requires:** Settings → CI/CD → Variables → **Minimum role to use pipeline variables = Maintainer**. New GitLab projects default to "No one allowed", which silently drops every variable typed in the Run pipeline form (found in Step 9).
+
 ### More safeguards, added when they are needed
 | Safeguard | What it does | When |
 |---|---|---|
@@ -562,6 +606,14 @@ Stopped without applying. Existing resources are unchanged.
 | No accidental data or network loss | Replacements and deletions need explicit approval |
 | Approval is recorded | The log shows who set `ALLOW_DESTRUCTIVE_CHANGES` |
 | Zero cost | Uses CloudFormation features and one extra CLI call |
+
+### Other options
+| Option | How it works | Why not (yet) |
+|---|---|---|
+| Manual approval of every change set | A person approves each plan before execute | Slows every change; our check only stops risky ones |
+| `--disable-rollback` | Keep failed resources for debugging | Leaves a half-built stack; never in shared environments |
+| Stack policies, termination protection, Retain | AWS-level protection per resource or stack | Added when stateful resources and prod exist (see "More safeguards") |
+| Policy-as-code (cfn-guard, Checkov) | Rules checked in the validate stage | Good next step for security rules |
 
 ### Common problems
 | Situation | Meaning | What to do |
@@ -662,6 +714,14 @@ GitLab → Operate → Environments now lists **dev** and **sit**, each with its
 | Safe order | sit can never get ahead of dev |
 | Independent environments | Separate stacks, VPCs, SSM paths, locks and histories |
 | Idempotent | Re-running changes nothing when nothing changed (dev reported "No changes") |
+
+### Other options
+| Option | How it works | Why not |
+|---|---|---|
+| Manual promotion | A person clicks to deploy the next environment | Used for preprod and prod (Step 9) |
+| Separate pipeline or repository per environment | Each environment deployed on its own | Duplication and drift between environments |
+| Parent-child pipelines | A parent pipeline triggers one child per environment | Useful with many products; overkill for one |
+| Branch per environment | Merging to a branch deploys there | Branches drift; one `main` plus promotion is simpler |
 
 ### Common problems
 | Problem | Cause | Fix |
@@ -811,6 +871,142 @@ Do not delete the stopped sit environment in GitLab: it is part of the record.
 
 ### Interview answer
 > "Environments are created and deleted on demand to save cost, and both go through the pipeline so we have a full record. A shared `.cfn-destroy` template gives each stack a manual destroy job that is also the GitLab environment's stop action. It logs who asked and which resources will go, deletes with the same least-privilege CloudFormation role that built the stack, and is safe to run twice. The first run failed with AccessDenied because the script used an action the role wasn't granted; least privilege stopped it before anything was deleted, and I fixed the script instead of widening the role. Afterwards CloudTrail showed `DeleteStack` made by the pipeline's role session, not a person's laptop."
+
+---
+
+## Step 9: preprod and prod with manual approval, and destroy jobs for every environment
+
+### What
+Every environment now has a **deploy** job and a **destroy** job, all built from the two shared templates:
+
+```
+merge to main
+  │
+  ▼
+validate ─► deploy:network:dev ─► ▶ deploy:network:preprod ─► ▶ deploy:network:prod
+           (automatic)           (manual approval)             (manual, only after preprod)
+
+destroy stage (all manual):
+  ▶ destroy:network:dev 🔒     ▶ destroy:network:preprod     ▶ destroy:network:prod 🔒
+  🔒 = needs CONFIRM_DESTROY=<stack name>
+```
+
+| Environment | Deploy | Destroy | Why |
+|---|---|---|---|
+| dev | Automatic on every merge to main | Manual + typed confirmation | The working environment: always up to date, hard to delete by accident |
+| preprod | Manual ▶, after dev | Manual, one click (Stop button) | Temporary: created to test a release, then removed |
+| prod | Manual ▶, only after preprod | Manual + typed confirmation | Most important: two explicit decisions to change, a typed name to delete |
+
+Environments are created **on demand**: preprod and prod exist only after someone clicks ▶, and are deleted when no longer needed.
+
+### Why
+| Reason | Detail |
+|---|---|
+| Approval gate | Nothing reaches preprod or prod without a person deciding; the click is logged with name and time |
+| Order is enforced | `needs` makes prod impossible before preprod, and preprod impossible before dev |
+| Cost | Environments exist only while needed |
+| Safety | Typed confirmation for the environments that matter; one click for the throw-away one |
+| Reuse | Six jobs, zero copied logic: each job only sets names and files |
+
+### How
+**1. A shared approval rule** (`.manual-approval`), mixed into preprod and prod:
+
+```yaml
+.manual-approval:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false        # pipeline waits ("blocked") until someone clicks
+
+deploy:network:preprod:
+  extends: [.cfn-deploy, .manual-approval]    # later entries override earlier ones
+  needs: ["deploy:network:dev"]
+  resource_group: pfp-preprod-network
+  environment:
+    name: preprod
+    on_stop: destroy:network:preprod
+  variables:
+    STACK_NAME: pfp-preprod-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/preprod/network.json
+```
+
+prod is the same with `needs: ["deploy:network:preprod"]` and prod's files.
+
+**2. An optional confirmation guard** in `.cfn-destroy`, turned on per job:
+
+```yaml
+      if [ "${REQUIRE_CONFIRMATION:-false}" = "true" ] && [ "${CONFIRM_DESTROY:-}" != "$STACK_NAME" ]; then
+        echo "Refusing to delete $STACK_NAME: confirmation required. Nothing was deleted."
+        exit 1
+      fi
+```
+
+```yaml
+destroy:network:prod:
+  extends: .cfn-destroy
+  ...
+  variables:
+    STACK_NAME: pfp-prod-network
+    REQUIRE_CONFIRMATION: "true"     # must run with CONFIRM_DESTROY=pfp-prod-network
+```
+
+**3. One GitLab setting:** Settings → CI/CD → Variables → **Minimum role to use pipeline variables = Maintainer**. Without it GitLab ignores typed variables and the guard can never be satisfied.
+
+**4. Using it:**
+
+| To | Do |
+|---|---|
+| Create preprod | Newest `main` pipeline → ▶ `deploy:network:preprod` |
+| Create prod | Same pipeline, after preprod succeeded → ▶ `deploy:network:prod` |
+| Delete preprod | Operate → Environments → preprod → **Stop** |
+| Delete dev or prod | Build → Pipelines → **New pipeline** → `main`, variable `CONFIRM_DESTROY` = `pfp-<env>-network` → Run → ■ `destroy:network:<env>` |
+
+**5. Tested end to end on 2026-11-25:**
+
+| Time (UTC) | Action | Result |
+|---|---|---|
+| 18:34 | ▶ preprod | `pfp-preprod-network` created (10.30.0.0/16, 22 resources, 5 SSM parameters) |
+| 18:39 | Stop preprod | Deleted |
+| 18:42 | ▶ prod (preprod had succeeded in that pipeline) | `pfp-prod-network` created (10.40.0.0/16) |
+| 18:51, 19:01 | Destroy prod without confirmation | **Refused, nothing deleted** (variables were blocked by the project setting) |
+| — | Setting changed to Maintainer | — |
+| 19:53 | Destroy prod with `CONFIRM_DESTROY` | Deleted. dev untouched; NAT 0, Elastic IPs 0 |
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Real approval gate on GitLab Free | Manual job + protected `main` + maintainers only |
+| Enforced order | dev → preprod → prod, never skipped |
+| Two levels of delete safety | One click for temporary preprod, typed name for dev and prod |
+| Everything recorded | Who clicked, who confirmed (the variable is saved with the pipeline), CloudTrail |
+| Cheap | preprod and prod cost nothing while they don't exist |
+
+### Other options
+| Option | How it works | Why not (now) |
+|---|---|---|
+| **Protected environments** with required approvers | GitLab blocks the job until named people approve in the UI | GitLab **Premium**. The best choice in a bank; our manual job + protected branch is the Free equivalent |
+| Deploy prod from **tags** (`v1.2.0`) | prod jobs run only on tag pipelines | Good for releases; adds a release process we don't need yet |
+| **Separate branches** per environment (`preprod`, `prod`) | Merge to a branch to deploy there | Branches drift apart; one `main` plus promotion is simpler and safer |
+| Separate **AWS accounts** per environment | Each environment in its own account (AWS Organizations) | Bank standard for isolation; one account is enough for this project |
+| **Termination protection** on prod | AWS itself refuses `DeleteStack` until protection is turned off | Planned with the Step 11 bootstrap update (the deploy role needs `UpdateTerminationProtection`) |
+| `allow_failure: true` on manual deploys | Pipeline shows "passed" instead of "blocked" | "Blocked" is clearer: it shows a release is waiting for approval |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| Pipeline shows **Blocked** | A manual deploy with `allow_failure: false` is waiting | Normal: click ▶ to approve, or leave it |
+| Pipeline shows **Canceled** although preprod worked | Someone pressed Cancel while prod was still waiting; the status covers **all** jobs | Nothing finished is undone. Check which job was cancelled and by whom |
+| Pipeline shows **Warning** | A job with `allow_failure: true` failed (for example a refused destroy) | Open the job; for a refused destroy nothing was deleted |
+| prod's ▶ is greyed out | `needs`: preprod has not succeeded in this pipeline | Run preprod first |
+| Typed `CONFIRM_DESTROY` but still "Refusing to delete" | Project setting "Minimum role to use pipeline variables" was **No one allowed** | Set it to **Maintainer** |
+| Clicked the job's ▶/■ icon, no variable form | The icon runs the job straight away | Set the variable on **New pipeline**, or click the job **name** |
+| **Retry** still runs old code | Retry re-runs the old commit | Use the newest `main` pipeline |
+| ▶ at the top of the destroy stage | "Run all manual jobs in this stage" | Never click it. dev and prod refuse without confirmation, so at most preprod is removed |
+| Stop button does nothing for dev or prod | Stop cannot pass variables, so the guard refuses | Use New pipeline with `CONFIRM_DESTROY` |
+
+### Interview answer
+> "Our pipeline promotes infrastructure dev → preprod → prod. dev deploys automatically on merge; preprod and prod are manual jobs, so a maintainer has to click to approve, and `needs` guarantees prod can't run before preprod. On GitLab Premium I'd use protected environments with required approvers; on Free, a manual job on a protected main branch gives the same control. Every environment also has a manual destroy job; dev and prod refuse to delete unless the person types the stack name as a pipeline variable. While testing we found GitLab's default blocks pipeline variables, so the guard refused even correct attempts. That's the safe failure direction, and we fixed it by allowing variables for maintainers only."
 
 ---
 
@@ -1036,3 +1232,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q22. How do you keep non-production environments cheap?**
 > They exist only while needed. Every environment is code plus a parameter file, so we can create it from the pipeline and delete it with a destroy job, with records both times. Expensive parts like EKS and MSK can be deleted nightly by a scheduled pipeline, and we avoid always-on costs such as NAT gateways by using VPC endpoints.
+
+**Q23. How do you implement deployment approvals in GitLab?**
+> On Premium, protected environments with required approvers. On Free, preprod and prod deploy jobs are `when: manual` with `allow_failure: false` on the protected main branch, so only maintainers can click them, the pipeline shows "blocked" until they do, and the click is logged. `needs` enforces the order dev → preprod → prod.
+
+**Q24. How do you stop someone deleting production by accident?**
+> Several layers: the destroy job is manual, only maintainers can run it, and it refuses unless the person passes `CONFIRM_DESTROY` equal to the stack name. CloudFormation termination protection on prod adds an AWS-level block, and stateful resources use `DeletionPolicy: Retain`.
+
+**Q25. What does a "blocked" or "warning" pipeline mean?**
+> Blocked means a manual job with `allow_failure: false` is waiting, which is our approval gate. Warning means the pipeline passed but a job allowed to fail did fail, for example a destroy job that refused because confirmation was missing. Canceled means someone cancelled a job that hadn't finished; work that already completed is not undone.
