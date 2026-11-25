@@ -4,10 +4,14 @@
 # deploy:   from main only, with GitLab OIDC (no stored AWS keys). Each deploy creates a
 #           change set, prints the plan, stops if the plan replaces or removes existing
 #           resources (unless ALLOW_DESTRUCTIVE_CHANGES=true), then executes it with the
-#           CloudFormation execution role. Starts with network -> dev; more products and
-#           environments (dev, preprod, prod) reuse the .cfn-deploy template below.
+#           CloudFormation execution role. Every product and environment reuses the
+#           .cfn-deploy template below.
+#           Promotion: dev (automatic) -> preprod (manual) -> prod (manual, after preprod).
+#           A manual deploy is the approval gate: the pipeline shows "blocked" until a
+#           maintainer clicks it. Environments are created on demand.
 # destroy:  manual only, from main. Deletes a stack through the pipeline so every
-#           removal is recorded; reuses the .cfn-destroy template below.
+#           removal is recorded; reuses the .cfn-destroy template below. Each destroy
+#           job is its environment's "Stop" action. prod also needs CONFIRM_DESTROY.
 #
 # Required CI/CD variables (Settings -> CI/CD -> Variables, all "Protected"):
 #   AWS_ROLE_ARN            deploy role from the bootstrap stack
@@ -211,6 +215,12 @@ validate:parameters:
         echo "Stack $STACK_NAME does not exist - nothing to delete."
         exit 0
       fi
+      # Extra guard for important stacks (prod): the person must type the stack name.
+      if [ "${REQUIRE_CONFIRMATION:-false}" = "true" ] && [ "${CONFIRM_DESTROY:-}" != "$STACK_NAME" ]; then
+        echo "Refusing to delete $STACK_NAME: confirmation required. Nothing was deleted."
+        echo "Run this job again and set the variable CONFIRM_DESTROY=$STACK_NAME"
+        exit 1
+      fi
       echo "Deleting stack $STACK_NAME (status $STATUS), requested by $GITLAB_USER_LOGIN"
       echo "Resources to be deleted:"
       aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
@@ -226,12 +236,79 @@ validate:parameters:
 
 # ------------------------------------------------------------ environments
 
+# Manual approval gate for preprod and prod: a maintainer clicks the job.
+# allow_failure: false keeps the pipeline "blocked" (waiting) until then.
+.manual-approval:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false
+
+# ---- network: dev (automatic on main)
+
 deploy:network:dev:
   extends: .cfn-deploy
-  resource_group: pfp-dev-network   # one deployment of this stack at a time
+  resource_group: pfp-dev-network   # one deployment or delete of this stack at a time
   environment:
     name: dev
+    on_stop: destroy:network:dev
   variables:
     STACK_NAME: pfp-dev-network
     TEMPLATE_FILE: products/network/template.yaml
     PARAMETER_FILE: environments/dev/network.json
+
+destroy:network:dev:
+  extends: .cfn-destroy
+  resource_group: pfp-dev-network
+  environment:
+    name: dev
+    action: stop
+  variables:
+    STACK_NAME: pfp-dev-network
+
+# ---- network: preprod (manual, only after dev succeeded)
+
+deploy:network:preprod:
+  extends: [.cfn-deploy, .manual-approval]
+  needs: ["deploy:network:dev"]
+  resource_group: pfp-preprod-network
+  environment:
+    name: preprod
+    on_stop: destroy:network:preprod
+  variables:
+    STACK_NAME: pfp-preprod-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/preprod/network.json
+
+destroy:network:preprod:
+  extends: .cfn-destroy
+  resource_group: pfp-preprod-network
+  environment:
+    name: preprod
+    action: stop
+  variables:
+    STACK_NAME: pfp-preprod-network
+
+# ---- network: prod (manual, only after preprod succeeded)
+
+deploy:network:prod:
+  extends: [.cfn-deploy, .manual-approval]
+  needs: ["deploy:network:preprod"]
+  resource_group: pfp-prod-network
+  environment:
+    name: prod
+    on_stop: destroy:network:prod
+  variables:
+    STACK_NAME: pfp-prod-network
+    TEMPLATE_FILE: products/network/template.yaml
+    PARAMETER_FILE: environments/prod/network.json
+
+destroy:network:prod:
+  extends: .cfn-destroy
+  resource_group: pfp-prod-network
+  environment:
+    name: prod
+    action: stop
+  variables:
+    STACK_NAME: pfp-prod-network
+    REQUIRE_CONFIRMATION: "true"     # must run with CONFIRM_DESTROY=pfp-prod-network
