@@ -5,9 +5,9 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | | |
 |---|---|
 | AWS region | `us-east-1` (N. Virginia) |
-| Environments | dev, sit, preprod, prod |
+| Environments | dev, preprod, prod, created and deleted on demand to save cost (sit was removed in Step 8) |
 | Deployment tool | AWS CloudFormation, run by GitLab CI/CD |
-| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once); `pfp-dev-network`, `pfp-sit-network` (by the pipeline) |
+| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once); `pfp-dev-network` (by the pipeline); `pfp-sit-network` deleted by the pipeline on 2026-11-25 |
 
 ## Progress
 
@@ -19,9 +19,13 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 4 | Add the deploy job to the pipeline (CI/CD variables + `.cfn-deploy`) | ✅ Done |
 | 5 | Deploy the network product to dev through the pipeline | ✅ Done |
 | 6 | Protect existing resources (automatic rollback + pipeline safety check) | ✅ Done |
-| 7 | Promote the network to sit (automatic after dev) | ✅ Done |
-| 8 | Promote the network to preprod and prod with manual approval | ⏳ Next |
-| 9 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
+| 7 | Promote the network to sit (automatic after dev) | ✅ Done, later removed in Step 8 |
+| 8 | Remove an environment through the pipeline (sit) | ✅ Done |
+| 9 | preprod and prod deploy jobs with manual approval, plus destroy jobs for all environments | ⏳ Next |
+| 10 | Remove the NAT gateway option from the network product | Planned |
+| 11 | Bootstrap update: security group permissions for the execution role | Planned |
+| 12 | Interface VPC endpoints (instead of NAT), off by default | Planned |
+| 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
 
@@ -574,6 +578,8 @@ Stopped without applying. Existing resources are unchanged.
 
 ## Step 7: Promote the network to sit
 
+> **Note:** sit was removed in [Step 8](#step-8-remove-an-environment-through-the-pipeline-sit); environments are now dev, preprod and prod. This step is kept as a record of how promotion with `needs` works, which Step 9 reuses for preprod and prod.
+
 ### What
 A second deploy job, `deploy:network:sit`, deploys the **same network template** with **sit's parameter file**, automatically, and only after dev has succeeded.
 
@@ -667,6 +673,144 @@ GitLab → Operate → Environments now lists **dev** and **sit**, each with its
 
 ### Interview answer
 > "We promote infrastructure through environments in order. The sit job reuses the same deploy template and network template with sit's parameter file, and uses `needs` so it only runs after dev succeeds; if dev fails, sit is never touched. Each environment has its own stack, VPC range, SSM path, lock and GitLab environment history. Preprod and prod follow the same pattern with a manual approval."
+
+---
+
+## Step 8: Remove an environment through the pipeline (sit)
+
+### What
+The project moved from four environments to three: **dev, preprod, prod**, created when needed and deleted when not, to save cost. sit was removed **through the pipeline**, not by hand, so the deletion is recorded like every deployment.
+
+Four merge requests, one purpose each:
+
+| Part | Merge request | Result |
+|---|---|---|
+| 8a | `ci: add reusable .cfn-destroy template and manual destroy job for sit` | New `destroy` stage, `.cfn-destroy` template, `destroy:network:sit` job |
+| fix | `fix(ci): list stack resources with an action the deploy role allows` | The first run failed with AccessDenied (see Common problems) |
+| 8b | (no code) a person clicked ▶ `destroy:network:sit` | `pfp-sit-network` deleted |
+| 8c | `chore: remove the sit environment` | sit jobs, `environments/sit/` and every sit mention removed |
+| 8d | `docs: add Step 8 to deployment guide` | This section |
+
+### Why
+| Reason | Detail |
+|---|---|
+| Cost | An environment that is not in use should not exist. With NAT gateways, EKS and MSK, an idle environment costs hundreds of dollars a month |
+| Fewer environments | dev → preprod → prod is enough for one team; sit added cost and pipeline time without adding a different kind of test |
+| Records | "We should have all records": every create **and** delete goes through Git and the pipeline, never through the console or a laptop |
+| Repeatable | The same destroy template deletes any stack, so environments can be created and deleted on demand |
+
+### Ways to delete a stack, and the one we chose
+| # | Method | Record it leaves | Used here |
+|---|---|---|---|
+| 1 | AWS Console → Delete | CloudTrail only, under a person's name | No |
+| 2 | AWS CLI `delete-stack` from a laptop | CloudTrail only | No |
+| 3 | **GitLab destroy job (manual ▶)** | Merge request + job log + GitLab environment history + stack events + CloudTrail | **Yes: main method** |
+| 4 | Nightly scheduled pipeline | Same as 3, triggered by a schedule | Later, for expensive stacks (EKS, MSK) |
+| 5 | Parameter toggles (`Enable...=false`) | Merge request + deploy job | For optional parts (endpoints), not whole environments |
+| 6 | Time-to-live tag + cleanup Lambda | CloudTrail + Lambda logs | Not needed for one team |
+
+### How
+**1. A reusable destroy template** in `.gitlab-ci.yml`:
+
+```yaml
+.cfn-destroy:
+  extends: .cfn-deploy            # same image, OIDC login and main-only rule
+  stage: destroy
+  needs: []                       # can run even if a deploy job failed
+  variables:
+    GIT_STRATEGY: none            # deleting needs no repository files
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true         # a waiting manual job does not block the pipeline
+  script:
+    # 1. If the stack does not exist: "nothing to delete", exit 0 (safe to click twice)
+    # 2. Print who asked:    "Deleting stack <name> (status ...), requested by <user>"
+    # 3. Print what goes:    describe-stack-resources -> table of resources
+    # 4. delete-stack --role-arn $CFN_EXECUTION_ROLE_ARN, then wait stack-delete-complete
+    # 5. On failure: print the DELETE_FAILED events with reasons, exit 1
+```
+
+**2. One small job per stack**, linked to the environment:
+
+```yaml
+deploy:network:sit:
+  ...
+  environment:
+    name: sit
+    on_stop: destroy:network:sit     # adds a "Stop" button on the sit environment
+
+destroy:network:sit:
+  extends: .cfn-destroy
+  resource_group: pfp-sit-network    # never runs at the same time as a sit deploy
+  environment:
+    name: sit
+    action: stop                     # GitLab records the environment as "Stopped"
+  variables:
+    STACK_NAME: pfp-sit-network
+```
+
+| Setting | Purpose |
+|---|---|
+| `when: manual` | A destroy never runs by itself; a person clicks ▶ and the log names them |
+| `environment: action: stop` + `on_stop` | GitLab shows a **Stop** button on the environment and records it as Stopped |
+| Same `resource_group` as the deploy | A deploy and a delete of the same stack can never overlap |
+| `--role-arn` execution role | CloudFormation deletes with the same least-privilege role that built the stack |
+| `needs: []` | Clean-up is still possible when a deploy in the same pipeline failed |
+
+**3. Run it:** GitLab → Operate → Environments → sit → **Stop**, or Build → Pipelines → newest `main` pipeline → ▶ `destroy:network:sit`.
+
+**4. Verify (read-only):**
+
+```powershell
+aws cloudformation list-stacks --region us-east-1 --stack-status-filter DELETE_COMPLETE --query "StackSummaries[?StackName=='pfp-sit-network'].[StackStatus,DeletionTime]"
+aws ec2 describe-vpcs --region us-east-1 --query "Vpcs[].CidrBlock"
+aws ssm get-parameters-by-path --region us-east-1 --path /pfp/sit --recursive --query "length(Parameters)"
+aws cloudtrail lookup-events --region us-east-1 --lookup-attributes AttributeKey=EventName,AttributeValue=DeleteStack --max-results 3 --query "Events[].[EventTime,Username]"
+```
+
+Result:
+
+| Check | Result |
+|---|---|
+| `pfp-sit-network` | `DELETE_COMPLETE` |
+| VPC `10.20.0.0/16` | Gone |
+| SSM `/pfp/sit/*` | 0 parameters (removed with the stack) |
+| dev | Untouched: `pfp-dev-network` `CREATE_COMPLETE`, 5 SSM parameters |
+| CloudTrail `DeleteStack` | Made by the role session `gitlab-cloudformation-infra-<pipeline-id>`, i.e. by the pipeline, not a laptop |
+| NAT / Elastic IPs | 0 / 0 |
+
+### Where the records live
+| Record | Shows | Kept |
+|---|---|---|
+| Git history + merge requests | **Why** and **what** changed, who approved | Permanently |
+| GitLab job log | **Who** clicked ▶, **when**, the list of deleted resources | Per GitLab retention |
+| GitLab environment history | sit marked **Stopped**, by whom and when | Permanently in the project |
+| CloudFormation stack events | Every resource deleted, with timestamps | 90 days after deletion |
+| AWS CloudTrail | Every API call (`DeleteStack`, `DeleteVpc`...) and which role made it | 90 days (free event history) |
+
+Do not delete the stopped sit environment in GitLab: it is part of the record.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Full audit trail | Five independent records of every deletion |
+| No laptop credentials | Deletes use the same OIDC role as deploys |
+| Reusable | Any stack gets a destroy job in about eight lines |
+| Safe to repeat | A missing stack is "nothing to delete", not an error |
+| Cost control | Environments exist only while needed |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `AccessDenied ... cloudformation:ListStackResources` | The script called an API action the deploy role is not granted (the role has `DescribeStackResources`, a different action) | Use `describe-stack-resources`. Do not widen the role when an allowed action does the same job. The job failed **before** `delete-stack`, so nothing was deleted |
+| Retry still fails after the fix is merged | **Retry re-runs the old commit's script** | Run the job from the newest `main` pipeline instead |
+| Paths like `/pfp/sit` rejected in Git Bash | Git Bash converts `/pfp/...` into a Windows path | Run in PowerShell, or set `MSYS_NO_PATHCONV=1` |
+| `DELETE_FAILED` on the VPC | Something outside the stack still uses it (an ENI, an instance, a manually created security group) | Read the reason in the job log, remove the outside resource, run the destroy job again |
+| Stop button missing on the environment | `on_stop` not set on the deploy job, or the job names do not match | Set `on_stop: <destroy job name>` exactly |
+
+### Interview answer
+> "Environments are created and deleted on demand to save cost, and both go through the pipeline so we have a full record. A shared `.cfn-destroy` template gives each stack a manual destroy job that is also the GitLab environment's stop action. It logs who asked and which resources will go, deletes with the same least-privilege CloudFormation role that built the stack, and is safe to run twice. The first run failed with AccessDenied because the script used an action the role wasn't granted; least privilege stopped it before anything was deleted, and I fixed the script instead of widening the role. Afterwards CloudTrail showed `DeleteStack` made by the pipeline's role session, not a person's laptop."
 
 ---
 
@@ -879,4 +1023,16 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 > The pipeline checks every change set and stops before applying if any resource would be replaced (`Replacement: True` or `Conditional`) or removed. Someone with rights on the protected main branch must rerun it with `ALLOW_DESTRUCTIVE_CHANGES=true`, which is logged. For data we use `DeletionPolicy` and `UpdateReplacePolicy: Retain`, and for preprod and prod stack policies and termination protection.
 
 **Q18. How do you promote infrastructure between environments?**
-> The same template is deployed to each environment with that environment's parameter file. In GitLab each environment is its own deploy job extending one shared deploy template; `needs` chains them so sit runs only after dev succeeds, and preprod and prod add a manual approval. Each environment has its own stack, non-overlapping VPC range, SSM path, resource group and deployment history.
+> The same template is deployed to each environment with that environment's parameter file. In GitLab each environment is its own deploy job extending one shared deploy template; `needs` chains them so a later environment runs only after the earlier one succeeds, and preprod and prod add a manual approval. Each environment has its own stack, non-overlapping VPC range, SSM path, resource group and deployment history.
+
+**Q19. How do you tear down an environment safely?**
+> Through a manual destroy job in the pipeline, never the console. It is the GitLab environment's stop action, logs who started it and which resources will be deleted, deletes with the same CloudFormation execution role that built the stack, and shares a resource group with the deploy job so they can never overlap. If the stack is already gone it exits cleanly. For prod we add termination protection and a confirmation variable.
+
+**Q20. How do you audit who deleted infrastructure?**
+> Five records: the merge request says why, the GitLab job log says who clicked and what was listed for deletion, the GitLab environment history shows it as stopped, CloudFormation stack events show each resource deleted, and CloudTrail shows `DeleteStack` with the role session name, which includes the pipeline ID. That links the AWS action back to the exact pipeline.
+
+**Q21. Tell me about a time least privilege stopped something.**
+> My first pipeline delete failed with AccessDenied on `ListStackResources`. The deploy role allowed `DescribeStackResources`, a similar but separate action. Because the listing ran before the delete, nothing was removed. I changed the script to use the allowed action rather than add a permission, merged the fix, and ran the job from the new pipeline, since Retry would have re-run the old script.
+
+**Q22. How do you keep non-production environments cheap?**
+> They exist only while needed. Every environment is code plus a parameter file, so we can create it from the pipeline and delete it with a destroy job, with records both times. Expensive parts like EKS and MSK can be deleted nightly by a scheduled pipeline, and we avoid always-on costs such as NAT gateways by using VPC endpoints.
