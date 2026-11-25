@@ -32,8 +32,8 @@ self-contained CloudFormation unit with exactly two files:
 
 Current products and their intended scope (per `README.md`):
 
-- `products/network/` — VPC, Subnets, Route Tables, Internet Gateway, NAT
-  Gateway, VPC Endpoints.
+- `products/network/` — VPC, Subnets, Route Tables, Internet Gateway,
+  VPC Endpoints (no NAT gateway).
 - `products/platform/` — IAM, KMS, SSM Parameter Store, AWS Secrets Manager,
   Security Groups.
 - `products/data/` — S3, AWS Glue, Lambda, Step Functions, Redshift, Athena,

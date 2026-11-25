@@ -6,6 +6,5 @@
   {"ParameterKey": "PublicSubnetACidr", "ParameterValue": "10.40.0.0/24"},
   {"ParameterKey": "PublicSubnetBCidr", "ParameterValue": "10.40.1.0/24"},
   {"ParameterKey": "PrivateSubnetACidr", "ParameterValue": "10.40.10.0/24"},
-  {"ParameterKey": "PrivateSubnetBCidr", "ParameterValue": "10.40.11.0/24"},
-  {"ParameterKey": "EnableNatGateway", "ParameterValue": "false"}
+  {"ParameterKey": "PrivateSubnetBCidr", "ParameterValue": "10.40.11.0/24"}
 ]
