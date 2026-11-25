@@ -27,6 +27,7 @@ stages:
   - validate
   - test
   - deploy
+  - destroy
 
 variables:
   PIP_CACHE_DIR: "$CI_PROJECT_DIR/.cache/pip"
@@ -184,6 +185,45 @@ validate:parameters:
       aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
         --query "Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}" --output table
 
+# ----------------------------------------------------------------- destroy
+
+# Reusable destroy template. A destroy job only sets STACK_NAME and an
+# environment with "action: stop", then "extends: .cfn-destroy".
+# Always manual: a person clicks it (or Stop on the environment), so the job log
+# records who deleted what and when.
+.cfn-destroy:
+  extends: .cfn-deploy            # same image, OIDC login and main-only rule
+  stage: destroy
+  needs: []                       # can run even if a deploy job failed
+  variables:
+    GIT_STRATEGY: none            # deleting needs no repository files
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true         # a waiting manual job does not block the pipeline
+  script:
+    - |
+      STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "NONE")
+      if [ "$STATUS" = "NONE" ]; then
+        echo "Stack $STACK_NAME does not exist - nothing to delete."
+        exit 0
+      fi
+      echo "Deleting stack $STACK_NAME (status $STATUS), requested by $GITLAB_USER_LOGIN"
+      echo "Resources to be deleted:"
+      aws cloudformation list-stack-resources --stack-name "$STACK_NAME" \
+        --query "StackResourceSummaries[].{Resource:LogicalResourceId,Type:ResourceType}" --output table
+      aws cloudformation delete-stack --stack-name "$STACK_NAME" --role-arn "$CFN_EXECUTION_ROLE_ARN"
+      if ! aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"; then
+        echo "Delete FAILED. Most recent failure reasons:"
+        aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
+          --query "StackEvents[?ResourceStatus=='DELETE_FAILED'].[LogicalResourceId,ResourceStatusReason]" --output table
+        exit 1
+      fi
+      echo "Stack $STACK_NAME deleted."
+
+# ------------------------------------------------------------ environments
+
 deploy:network:dev:
   extends: .cfn-deploy
   resource_group: pfp-dev-network   # one deployment of this stack at a time
@@ -201,7 +241,17 @@ deploy:network:sit:
   resource_group: pfp-sit-network
   environment:
     name: sit
+    on_stop: destroy:network:sit     # adds a "Stop" button on the sit environment
   variables:
     STACK_NAME: pfp-sit-network
     TEMPLATE_FILE: products/network/template.yaml
     PARAMETER_FILE: environments/sit/network.json
+
+destroy:network:sit:
+  extends: .cfn-destroy
+  resource_group: pfp-sit-network    # never runs at the same time as a sit deploy
+  environment:
+    name: sit
+    action: stop                     # GitLab records the environment as "Stopped"
+  variables:
+    STACK_NAME: pfp-sit-network
