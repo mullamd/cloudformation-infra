@@ -11,7 +11,7 @@
 #           maintainer clicks it. Environments are created on demand.
 # destroy:  manual only, from main. Deletes a stack through the pipeline so every
 #           removal is recorded; reuses the .cfn-destroy template below. Each destroy
-#           job is its environment's "Stop" action. prod also needs CONFIRM_DESTROY.
+#           job is its environment's "Stop" action. dev and prod also need CONFIRM_DESTROY.
 #
 # Required CI/CD variables (Settings -> CI/CD -> Variables, all "Protected"):
 #   AWS_ROLE_ARN            deploy role from the bootstrap stack
@@ -265,6 +265,7 @@ destroy:network:dev:
     action: stop
   variables:
     STACK_NAME: pfp-dev-network
+    REQUIRE_CONFIRMATION: "true"     # must run with CONFIRM_DESTROY=pfp-dev-network
 
 # ---- network: preprod (manual, only after dev succeeded)
 
