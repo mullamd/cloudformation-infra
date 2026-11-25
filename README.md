@@ -61,7 +61,6 @@ cloudformation-infra/
 │   └── containers/
 ├── environments/
 │   ├── dev/
-│   ├── sit/
 │   ├── preprod/
 │   └── prod/
 ├── ci/
@@ -77,7 +76,6 @@ cloudformation-infra/
 The infrastructure will support:
 
 - dev
-- sit
 - preprod
 - prod
 

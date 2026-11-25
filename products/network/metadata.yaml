@@ -11,7 +11,7 @@ used_by: [platform, data, streaming, containers]
 
 parameters:
   ProjectName: Short project name for resource names and SSM prefix (default pfp)
-  Environment: dev | sit | preprod | prod
+  Environment: dev | preprod | prod
   Owner: Owner tag value
   VpcCidr: VPC CIDR block
   PublicSubnetACidr: Public subnet, Availability Zone A
@@ -35,5 +35,5 @@ stack_name: <ProjectName>-<Environment>-network
 
 # Values live only in the parameter files (one source of truth).
 environments:
-  supported: [dev, sit, preprod, prod]
+  supported: [dev, preprod, prod]
   parameter_file: environments/<Environment>/network.json

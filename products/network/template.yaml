@@ -22,7 +22,7 @@ Parameters:
     Description: Short lowercase project name used in resource names and the SSM prefix.
   Environment:
     Type: String
-    AllowedValues: [dev, sit, preprod, prod]
+    AllowedValues: [dev, preprod, prod]
     Description: Deployment environment.
   Owner:
     Type: String

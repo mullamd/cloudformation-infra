@@ -18,7 +18,7 @@ it already runs.
 Reusable AWS infrastructure managed with AWS CloudFormation and deployed via
 GitLab CI/CD: `GitLab → GitLab CI/CD → AWS CloudFormation → AWS`. Templates
 here are meant to be reused across multiple AWS projects and environments
-(dev, sit, preprod, prod), not tied to a single application. Per-environment
+(dev, preprod, prod), not tied to a single application. Per-environment
 parameters live in `environments/<env>/`.
 
 ## Architecture
