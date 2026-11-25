@@ -14,7 +14,6 @@ that can be used across multiple AWS projects and environments.
   - Subnets
   - Route Tables
   - Internet Gateway
-  - NAT Gateway
   - VPC Endpoints
 
 - Platform

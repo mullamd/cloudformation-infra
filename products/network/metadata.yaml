@@ -2,7 +2,8 @@ name: network
 version: 1.0.0
 description: >-
   VPC with public and private subnets across two Availability Zones, free S3 and
-  DynamoDB gateway endpoints, and an optional NAT gateway.
+  DynamoDB gateway endpoints. No NAT gateway: private subnets reach AWS services
+  through VPC endpoints.
 owner: platform-team
 template: template.yaml
 
@@ -18,7 +19,6 @@ parameters:
   PublicSubnetBCidr: Public subnet, Availability Zone B
   PrivateSubnetACidr: Private subnet, Availability Zone A
   PrivateSubnetBCidr: Private subnet, Availability Zone B
-  EnableNatGateway: "true | false (default false: about $32/month when enabled)"
 
 ssm_parameters:
   - /<ProjectName>/<Environment>/network/vpc-id
@@ -29,7 +29,6 @@ ssm_parameters:
 
 cost:
   default: "$0: VPC, subnets, route tables and gateway endpoints are free"
-  with_nat_gateway: "about $32/month plus data processing"
 
 stack_name: <ProjectName>-<Environment>-network
 
