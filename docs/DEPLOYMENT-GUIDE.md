@@ -22,8 +22,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 7 | Promote the network to sit (automatic after dev) | ✅ Done, later removed in Step 8 |
 | 8 | Remove an environment through the pipeline (sit) | ✅ Done |
 | 9 | preprod and prod deploy jobs with manual approval, plus destroy jobs for all environments | ✅ Done |
-| 10 | Remove the NAT gateway option from the network product | ⏳ Next |
-| 11 | Bootstrap update: security group permissions for the execution role | Planned |
+| 10 | Remove the NAT gateway option from the network product (use VPC endpoints) | ✅ Done |
+| 11 | Bootstrap update: security group permissions for the execution role | ⏳ Next |
 | 12 | Interface VPC endpoints (instead of NAT), off by default | Planned |
 | 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
 
@@ -1010,6 +1010,130 @@ destroy:network:prod:
 
 ---
 
+## Step 10: Remove the NAT gateway, use VPC endpoints for private subnets
+
+### What
+The network product no longer has a NAT gateway option. **Private subnets have no route to the internet.** Everything in them reaches AWS services through **VPC endpoints**:
+
+| Endpoint type | What it is | Services | Cost (us-east-1) | Status |
+|---|---|---|---|---|
+| **Gateway endpoint** | An entry in the private route tables | S3 and DynamoDB only | **Free** | In the template since Step 5 |
+| **Interface endpoint** (PrivateLink) | A private network interface (ENI) with a private IP in the subnet, one per service per AZ | Almost every other AWS service | ~$0.01 per hour per AZ (~$7.30/month) + $0.01/GB | Step 12, off by default |
+
+```
+Private subnet ──► route table ──► S3 / DynamoDB gateway endpoints ──► S3, DynamoDB
+      │
+      └──► interface endpoints (Step 12) ──► ECR, STS, SSM, Secrets Manager, Bedrock, ...
+      ✗ no 0.0.0.0/0 route: no internet
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Security | No internet egress from private workloads: data cannot be sent to the internet, even by compromised code. Traffic to AWS stays on the AWS network |
+| Bank pattern | Regulated companies commonly run private workloads with **no internet egress, only VPC endpoints**, and add endpoint policies to restrict which resources can be reached |
+| Cost control | Gateway endpoints are free. Interface endpoints are switched on only while the services that need them exist |
+| Simpler template | One less option that could be switched on by mistake |
+
+### How
+**Removed** from `products/network/template.yaml`: the `EnableNatGateway` parameter, the `CreateNatGateway` condition, `NatGatewayEip`, `NatGateway`, `PrivateRouteANat`, `PrivateRouteBNat` and the `NatGatewayEnabled` output. **Removed** the parameter from all three `environments/<env>/network.json` files in the **same** merge request: CloudFormation rejects a parameter that the template does not declare. Also updated `metadata.yaml`, `README.md` and `CLAUDE.md`.
+
+The NAT was never created in any environment (`EnableNatGateway` was always `false`), so dev keeps exactly the same 22 resources and the change set has nothing to replace or remove.
+
+Checks before merging:
+
+| Check | Result |
+|---|---|
+| yamllint, JSON, cfn-lint (template alone and with each environment's parameters) | Pass |
+| dev resources before vs after | 22 → 22, none removed or added |
+| Parameter files match the template's parameters | dev, preprod, prod: yes |
+| Remaining `0.0.0.0/0` route | Only the **public** route table → internet gateway |
+
+**What each component will use** (endpoints added in Step 12, only the ones a stage needs):
+
+| Component (private subnet) | Needs to reach | Endpoint |
+|---|---|---|
+| Scoring Lambda | DynamoDB, S3 | Gateway (free) |
+| | SSM Parameter Store, Secrets Manager | `ssm`, `secretsmanager` |
+| MSK → Lambda trigger (event source mapping runs in the VPC) | Lambda, STS | `lambda`, `sts` |
+| Fraud Investigation Agent | Bedrock (Claude) | `bedrock-runtime` |
+| EKS worker nodes | Pull images, join the cluster, logs | `ecr.api`, `ecr.dkr`, `ec2`, `eks`, `eks-auth`, `sts`, `logs` + S3 gateway (image layers are stored in S3) |
+| Risk analytics portal (on EKS) | Athena, Glue catalog, Bedrock | `athena`, `glue`, `bedrock-runtime` |
+| Aurora, MSK brokers | Nothing outside the VPC | None |
+
+**What no longer works without internet, and the replacement:**
+
+| Does not work | Instead |
+|---|---|
+| Pulling images from Docker Hub or other public registries | Build in GitLab (the runner has internet) and push to **ECR**; pods pull only from ECR |
+| `pip install` or downloads at runtime | Install everything **when building the image** |
+| Calling non-AWS APIs | Not needed in this project. If ever needed: a NAT gateway or an egress proxy with an allow-list |
+
+### NAT gateway vs VPC endpoints: comparison
+
+| | NAT gateway | Gateway endpoint (S3, DynamoDB) | Interface endpoint |
+|---|---|---|---|
+| What it gives | Outbound **internet** for private subnets | Private access to S3 / DynamoDB | Private access to one AWS service |
+| Reaches non-AWS sites | **Yes** | No | No |
+| Hourly cost (us-east-1) | ~$0.045 per NAT | Free | ~$0.01 per endpoint per AZ |
+| Data cost | ~$0.045/GB | Free | ~$0.01/GB |
+| One for many services | Yes, one NAT serves everything | One per service (2 exist) | One **per service per AZ** |
+| Security | Any destination on the internet unless restricted (firewall, proxy) | Traffic never leaves AWS; endpoint policies can limit buckets and tables | Same, plus security groups on the endpoint |
+| Resilience | One per AZ for high availability | Regional, highly available | One per AZ you enable |
+
+**Cost depends on how many endpoints and for how long**:
+
+| Scenario | 1 NAT gateway | ~12 interface endpoints, 1 AZ | ~12 interface endpoints, 2 AZs |
+|---|---|---|---|
+| On all month | ~$33 | ~$88 | ~$175 |
+| On 2 hours a day (this project) | ~$2.70 | ~$7.20 | ~$14.40 |
+| Moving 100 GB | ~$4.50 | ~$1 | ~$1 |
+
+So endpoints are **not automatically cheaper**: they win on security, on data cost, and when only a few are needed; a NAT wins on hourly cost when many services are used and on internet access. We accept a few dollars more per month for no internet egress, and keep it low by enabling only the endpoints each stage needs and deleting environments when idle.
+
+### When to use which
+
+| Use | When |
+|---|---|
+| **Gateway endpoints** | Always, for S3 and DynamoDB. Free, and they also cut NAT data charges when a NAT exists |
+| **Interface endpoints only (no NAT)** | Workloads only talk to AWS services; security or compliance requires no internet egress (banks, payments, health); data volumes are high |
+| **NAT gateway** | Workloads must reach the internet: third-party APIs, public package registries, software updates; or many AWS services are used 24/7 by a small team and cost matters more than isolation |
+| **Both** | Endpoints for AWS traffic (cheaper per GB, private) plus a NAT for the few internet calls, usually with a network firewall or proxy allow-list in front |
+| **Central egress** (large companies) | One shared NAT or firewall VPC behind a Transit Gateway serves many accounts; shared interface endpoints in a hub VPC |
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| No internet egress | Smaller attack surface; nothing can leave for the internet |
+| Private AWS traffic | Requests to S3, DynamoDB and other services never cross the internet |
+| Cheaper data | $0.01/GB or free, instead of $0.045/GB through a NAT |
+| Fine-grained control | Endpoint policies and security groups per service |
+| No idle NAT bill | Nothing is charged while the environment is only a VPC |
+
+### Other options
+| Option | Why not |
+|---|---|
+| Keep the NAT as an optional switch | Allowed internet egress by mistake is the risk we want to remove; can be re-added if a real internet need appears |
+| NAT instance (an EC2 acting as NAT) | Cheaper, but we would patch, scale and secure it ourselves |
+| Egress proxy or AWS Network Firewall with allow-list | The bank answer when **some** internet is required; more cost and setup than this project needs |
+| IPv6 with an egress-only internet gateway | Free outbound, but many AWS services and tools still expect IPv4 |
+| Run Lambdas outside the VPC | They would reach AWS services over public endpoints without any VPC endpoints, but cannot reach MSK or Aurora in private subnets |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| Deploy fails: parameter `EnableNatGateway` does not exist | A parameter file still sets it | Remove it from every `environments/<env>/network.json` in the same merge request |
+| Pod stuck in `ImagePullBackOff` | Image is on Docker Hub, or the ECR endpoints or S3 gateway endpoint are missing | Push images to ECR; enable `ecr.api`, `ecr.dkr` and keep the S3 gateway endpoint |
+| Lambda times out calling Secrets Manager or SSM | No interface endpoint, so the call has nowhere to go | Enable the endpoint, with private DNS on and a security group allowing 443 from the VPC |
+| EKS nodes never join the cluster | Missing `ec2`, `eks`, `sts` or ECR endpoints | Enable the endpoints in the subnets the nodes use |
+| Endpoint exists but calls still time out | Private DNS disabled, or the endpoint security group blocks 443 | Turn on private DNS; allow TCP 443 from the VPC CIDR |
+| Unexpected endpoint bill | Interface endpoints left on with no workload | Switch them off (Step 12 parameter) or delete the environment |
+
+### Interview answer
+> "Our private subnets have no route to the internet. S3 and DynamoDB are reached through free gateway endpoints, and other AWS services such as ECR, STS, Secrets Manager and Bedrock through interface endpoints that we enable only when the stage needs them. That removes internet egress, which is the usual requirement in banking, and makes data transfer cheaper than through a NAT. It isn't automatically cheaper per hour: twelve interface endpoints cost more than one NAT if left on all month, so we enable only the endpoints each workload needs and delete environments when idle. Images come only from ECR and dependencies are baked in at build time. If we ever needed internet access, I'd add a NAT behind a firewall allow-list rather than open egress."
+
+---
+
 ## Concepts
 
 ### Who deploys what
@@ -1231,7 +1355,7 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 > My first pipeline delete failed with AccessDenied on `ListStackResources`. The deploy role allowed `DescribeStackResources`, a similar but separate action. Because the listing ran before the delete, nothing was removed. I changed the script to use the allowed action rather than add a permission, merged the fix, and ran the job from the new pipeline, since Retry would have re-run the old script.
 
 **Q22. How do you keep non-production environments cheap?**
-> They exist only while needed. Every environment is code plus a parameter file, so we can create it from the pipeline and delete it with a destroy job, with records both times. Expensive parts like EKS and MSK can be deleted nightly by a scheduled pipeline, and we avoid always-on costs such as NAT gateways by using VPC endpoints.
+> They exist only while needed. Every environment is code plus a parameter file, so we can create it from the pipeline and delete it with a destroy job, with records both times. Expensive parts like EKS and MSK can be deleted nightly by a scheduled pipeline, Networking follows the same rule: interface endpoints are switched on only while the services that need them exist (they cost about $0.01 per hour each, so leaving many on all month can cost more than a NAT gateway).
 
 **Q23. How do you implement deployment approvals in GitLab?**
 > On Premium, protected environments with required approvers. On Free, preprod and prod deploy jobs are `when: manual` with `allow_failure: false` on the protected main branch, so only maintainers can click them, the pipeline shows "blocked" until they do, and the click is logged. `needs` enforces the order dev → preprod → prod.
@@ -1241,3 +1365,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q25. What does a "blocked" or "warning" pipeline mean?**
 > Blocked means a manual job with `allow_failure: false` is waiting, which is our approval gate. Warning means the pipeline passed but a job allowed to fail did fail, for example a destroy job that refused because confirmation was missing. Canceled means someone cancelled a job that hadn't finished; work that already completed is not undone.
+
+**Q26. How do private resources reach AWS services without a NAT gateway?**
+> Through VPC endpoints. Gateway endpoints for S3 and DynamoDB are route-table entries and free. Interface endpoints put a private IP for a service such as ECR, STS or Secrets Manager inside the subnet; with private DNS on, the normal service hostname resolves to that IP, so application code doesn't change. The endpoint's security group must allow HTTPS from the VPC.
+
+**Q27. NAT gateway or VPC endpoints: which would you choose?**
+> It depends on the requirement. If workloads only need AWS services and compliance wants no internet egress, endpoints only. If they need third-party APIs or public package registries, a NAT, ideally behind a firewall allow-list, plus gateway endpoints to keep S3 and DynamoDB traffic off the NAT. Cost depends on numbers: one NAT is about $33 a month; each interface endpoint about $7.30 per AZ, so a dozen left on all month costs more than a NAT, but data through endpoints is cheaper.
+
+**Q28. How do EKS nodes pull images without internet access?**
+> Images live in ECR. Nodes need the `ecr.api` and `ecr.dkr` interface endpoints for authentication and the registry API, and the S3 gateway endpoint because ECR stores image layers in S3. They also need `ec2`, `eks` and `sts` endpoints to join the cluster. Nothing comes from Docker Hub; dependencies are baked into images in the GitLab pipeline.
