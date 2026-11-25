@@ -5,7 +5,9 @@
 #           change set, prints the plan, stops if the plan replaces or removes existing
 #           resources (unless ALLOW_DESTRUCTIVE_CHANGES=true), then executes it with the
 #           CloudFormation execution role. Starts with network -> dev; more products and
-#           environments reuse the .cfn-deploy template below.
+#           environments (dev, preprod, prod) reuse the .cfn-deploy template below.
+# destroy:  manual only, from main. Deletes a stack through the pipeline so every
+#           removal is recorded; reuses the .cfn-destroy template below.
 #
 # Required CI/CD variables (Settings -> CI/CD -> Variables, all "Protected"):
 #   AWS_ROLE_ARN            deploy role from the bootstrap stack
@@ -233,25 +235,3 @@ deploy:network:dev:
     STACK_NAME: pfp-dev-network
     TEMPLATE_FILE: products/network/template.yaml
     PARAMETER_FILE: environments/dev/network.json
-
-# Promotion: sit runs only after dev succeeded. Same template, sit parameters.
-deploy:network:sit:
-  extends: .cfn-deploy
-  needs: ["deploy:network:dev"]
-  resource_group: pfp-sit-network
-  environment:
-    name: sit
-    on_stop: destroy:network:sit     # adds a "Stop" button on the sit environment
-  variables:
-    STACK_NAME: pfp-sit-network
-    TEMPLATE_FILE: products/network/template.yaml
-    PARAMETER_FILE: environments/sit/network.json
-
-destroy:network:sit:
-  extends: .cfn-destroy
-  resource_group: pfp-sit-network    # never runs at the same time as a sit deploy
-  environment:
-    name: sit
-    action: stop                     # GitLab records the environment as "Stopped"
-  variables:
-    STACK_NAME: pfp-sit-network
