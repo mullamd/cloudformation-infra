@@ -7,7 +7,7 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | AWS region | `us-east-1` (N. Virginia) |
 | Environments | dev, preprod, prod, created and deleted on demand to save cost (sit was removed in Step 8) |
 | Deployment tool | AWS CloudFormation, run by GitLab CI/CD |
-| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand, once); `pfp-dev-network` (by the pipeline). Created and deleted by the pipeline on 2026-11-25: `pfp-preprod-network`, `pfp-prod-network` (Step 9 test); deleted: `pfp-sit-network` |
+| Stacks deployed so far | `pfp-bootstrap-gitlab-oidc` (by hand; created in Step 3, updated in Step 11); `pfp-dev-network` (by the pipeline). Created and deleted by the pipeline on 2026-11-25: `pfp-preprod-network`, `pfp-prod-network` (Step 9 test); deleted: `pfp-sit-network` |
 
 ## Progress
 
@@ -23,8 +23,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 8 | Remove an environment through the pipeline (sit) | ✅ Done |
 | 9 | preprod and prod deploy jobs with manual approval, plus destroy jobs for all environments | ✅ Done |
 | 10 | Remove the NAT gateway option from the network product (use VPC endpoints) | ✅ Done |
-| 11 | Bootstrap update: security group permissions for the execution role | ⏳ Next |
-| 12 | Interface VPC endpoints (instead of NAT), off by default | Planned |
+| 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); 11b: prod locked after deploy | ✅ Done |
+| 12 | Interface VPC endpoints (instead of NAT), off by default | ⏳ Next |
 | 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
@@ -1135,6 +1135,205 @@ So endpoints are **not automatically cheaper**: they win on security, on data co
 
 ---
 
+## Step 11: Update the pipeline's permissions (bootstrap roles)
+
+### What
+Change what the pipeline's two IAM roles may do, in `bootstrap/gitlab-oidc.yaml`, and apply the change **by hand from a workstation** with a reviewed change set.
+
+| Role | Added | Removed | Why |
+|---|---|---|---|
+| Execution role (`pfp-cfn-execution-role`, used by CloudFormation) | `ec2:CreateSecurityGroup`, `DeleteSecurityGroup`, `Authorize/RevokeSecurityGroupIngress`, `Authorize/RevokeSecurityGroupEgress`; `route53:AssociateVPCWithHostedZone` | `ec2:AllocateAddress`, `ReleaseAddress`, `CreateNatGateway`, `DeleteNatGateway` | Interface endpoints (Step 12) need a security group and private DNS; the NAT option no longer exists (Step 10) |
+| Deploy role (`pfp-gitlab-infra-deploy-role`, used by the pipeline) | `cloudformation:UpdateTerminationProtection` on `pfp-*` stacks | — | Lets the pipeline lock prod (Step 11b) |
+
+**No `iam:*` action was added to either role.**
+
+### Why
+| Reason | Detail |
+|---|---|
+| The next steps need it | Without the security group actions, Step 12 fails with AccessDenied, as Step 8 did with `ListStackResources` |
+| Least privilege | Permissions nothing uses are a risk; the NAT and Elastic IP actions were removed with the NAT option |
+| The pipeline cannot do it itself | Neither role has IAM rights, on purpose, so the pipeline can never give itself more power. An administrator applies bootstrap changes |
+| Enterprise pattern | Banks keep pipeline permissions in a separate, rarely changed stack owned by the platform or security team |
+
+```
+Normal change:      merge request ──► pipeline (deploy role) ──► CloudFormation (execution role) ──► resources
+Permission change:  merge request ──► merge ──► administrator applies the bootstrap change set from a workstation
+```
+
+### How
+**1. Change the template** on a feature branch, merge request, merge. The pipeline only **lints** `bootstrap/`; it never deploys it.
+
+**2. Plan from the workstation** (nothing changes yet). `UsePreviousValue` keeps the four parameters exactly as they are:
+
+```powershell
+aws cloudformation create-change-set --stack-name pfp-bootstrap-gitlab-oidc --change-set-name step11-permissions --change-set-type UPDATE --template-body file://bootstrap/gitlab-oidc.yaml --parameters ParameterKey=ProjectName,UsePreviousValue=true ParameterKey=GitLabProjectPath,UsePreviousValue=true ParameterKey=AllowedBranch,UsePreviousValue=true ParameterKey=GitLabAudience,UsePreviousValue=true --capabilities CAPABILITY_NAMED_IAM --region us-east-1
+```
+
+**3. Review the plan:**
+
+```powershell
+aws cloudformation describe-change-set --stack-name pfp-bootstrap-gitlab-oidc --change-set-name step11-permissions --region us-east-1 --query "Changes[].ResourceChange.{Action:Action,Resource:LogicalResourceId,Replacement:Replacement}" --output table
+```
+
+| Action | Resource | Replacement | Changed |
+|---|---|---|---|
+| Modify | CloudFormationExecutionRole | False | Policies |
+| Modify | GitLabDeployRole | False | Policies |
+
+OIDC provider not in the plan; parameters unchanged; nothing removed or replaced.
+
+**4. Apply and wait:**
+
+```powershell
+aws cloudformation execute-change-set --stack-name pfp-bootstrap-gitlab-oidc --change-set-name step11-permissions --region us-east-1
+aws cloudformation wait stack-update-complete --stack-name pfp-bootstrap-gitlab-oidc --region us-east-1
+```
+
+Result: `UPDATE_COMPLETE`. Role names and ARNs did not change, so the GitLab CI/CD variables stay valid.
+
+**5. Prove it with the IAM policy simulator** (read-only: AWS answers "would this be allowed?" without doing anything):
+
+```powershell
+aws iam simulate-principal-policy --policy-source-arn <execution-role-arn> --action-names ec2:CreateSecurityGroup ec2:CreateNatGateway iam:CreateRole --query "EvaluationResults[].[EvalActionName,EvalDecision]" --output text
+```
+
+| Role | Action | Result |
+|---|---|---|
+| Deploy role | `cloudformation:UpdateTerminationProtection` | allowed |
+| Execution role | `ec2:CreateSecurityGroup`, `ec2:AuthorizeSecurityGroupIngress` | allowed |
+| Execution role | `ec2:CreateNatGateway`, `ec2:AllocateAddress` | implicitDeny (removed) |
+| Execution role | `iam:CreateRole` | implicitDeny (no IAM rights) |
+
+Before writing the change, the deployed template was compared with Git: they matched, so the plan showed only this change.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| The pipeline cannot escalate | It has no way to edit its own roles |
+| Reviewed twice | Once as a merge request, once as a change set before applying |
+| Proven, not assumed | The policy simulator confirms new permissions work and removed ones are gone |
+| Nothing else touched | Policies only; names, ARNs, trust and GitLab variables unchanged |
+
+### Other options
+| Option | How it works | Why not (now) |
+|---|---|---|
+| **Bootstrap pipeline job** | A separate manual job with its own more powerful role applies the bootstrap; nothing runs from a laptop | The enterprise answer and a good future improvement. That role must itself be created by hand once, and it is a high-value target that needs tight trust rules |
+| Give the deploy role IAM rights | The pipeline updates its own roles | Lets a compromised pipeline give itself any permission |
+| Wildcard permissions (`ec2:*`) | Never AccessDenied again | Far more than needed; fails any security review |
+| AWS Control Tower / Account Factory customizations | A central team rolls pipeline roles out to every account | Fits many accounts; this project has one |
+| Console edit of the role policy | Click and save | Drift: Git no longer matches AWS, and there is no plan or review |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `InsufficientCapabilitiesException` | Missing `--capabilities CAPABILITY_NAMED_IAM` | Add it: the stack changes named IAM roles |
+| Plan shows `Replacement: True` on a role | A changed role name or path | Stop. Keep names stable; a replaced role gets a new ARN and breaks the GitLab variables |
+| Parameters changed unexpectedly | Parameters not passed with `UsePreviousValue=true` | Pass every parameter with `UsePreviousValue=true` |
+| Git and AWS differ before the change | Someone edited the role in the console | Compare `get-template` with Git first; fix the drift before planning |
+| Pipeline still gets AccessDenied after the update | The change set was created but never executed, or the wrong action name | Check the stack is `UPDATE_COMPLETE`; test the exact action with the policy simulator |
+| Simulator says denied for a resource-scoped action | Simulated against `*` instead of a `pfp-*` ARN | Pass `--resource-arns` matching the policy's resource |
+
+### Interview answer
+> "Our pipeline roles live in a separate bootstrap stack. The pipeline has no IAM rights, so it can't change its own permissions; an administrator applies bootstrap changes from a reviewed change set. When we removed the NAT gateway we also removed the unused NAT permissions, and added only what the next step needed: security group actions for VPC endpoints and termination protection for prod. I checked the deployed template matched Git first, reviewed the plan showed only policy changes with no replacement, then proved the result with the IAM policy simulator. In a larger organisation I'd move this to a separate, tightly trusted bootstrap pipeline owned by the platform team."
+
+---
+
+## Step 11b: Lock prod with termination protection
+
+### What
+After every successful deploy of prod, the pipeline turns on **CloudFormation termination protection** for `pfp-prod-network`. AWS then refuses **every** delete of that stack, from the pipeline, the console or the CLI, until the protection is turned off on purpose. The prod destroy job turns it off only after the typed confirmation passes.
+
+### Why
+| Without it | With it |
+|---|---|
+| The pipeline guard (`CONFIRM_DESTROY`) only protects deletes that go through GitLab | AWS itself blocks deletes from anywhere |
+| An administrator in the console could delete prod with one click | The console shows an error; protection must be turned off first, which is a separate, logged action |
+
+The pipeline guard is like a receptionist who asks "are you sure?"; termination protection is a lock on the door.
+
+### How
+**`.cfn-deploy`**: a small function, called after a successful deploy **and** on the "no changes" path, so prod is locked even when nothing changed:
+
+```bash
+protect_stack() {
+  if [ "${TERMINATION_PROTECTION:-false}" = "true" ]; then
+    aws cloudformation update-termination-protection --enable-termination-protection \
+      --stack-name "$STACK_NAME" > /dev/null
+    echo "Termination protection: ON for $STACK_NAME"
+  fi
+}
+```
+
+**`.cfn-destroy`**: after the `CONFIRM_DESTROY` check passes:
+
+```bash
+PROTECTED=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+  --query "Stacks[0].EnableTerminationProtection" --output text)
+if [ "$PROTECTED" = "True" ]; then
+  if [ "${REQUIRE_CONFIRMATION:-false}" != "true" ]; then
+    echo "Refusing: termination protection is on and this job has no confirmation guard."
+    exit 1
+  fi
+  echo "Turning OFF termination protection for $STACK_NAME (confirmed by $GITLAB_USER_LOGIN)"
+  aws cloudformation update-termination-protection --no-enable-termination-protection --stack-name "$STACK_NAME"
+fi
+```
+
+**`deploy:network:prod`**: `TERMINATION_PROTECTION: "true"`.
+
+Tested before merging with a fake `aws` command (no AWS calls):
+
+| Scenario | Result |
+|---|---|
+| Deploy prod with changes / with no changes | Protection on, both times |
+| Deploy dev | No protection |
+| Destroy prod without confirmation | Refused; protection untouched |
+| Destroy prod with confirmation | Protection off (logged), then delete |
+| Protected stack, job without a confirmation guard | Refused |
+| Unprotected preprod | Deleted with one click |
+
+A live test (deploy prod, try to delete it in the console, delete it with confirmation) is planned.
+
+**Protection layers for prod now:**
+
+| # | Layer | Stops |
+|---|---|---|
+| 1 | Manual approval, maintainers only | Accidental or unauthorised deploys |
+| 2 | `needs`: preprod must succeed first | Skipping the rehearsal |
+| 3 | Safety check on every change set | Replacing or removing resources without approval |
+| 4 | `CONFIRM_DESTROY=pfp-prod-network` | Deleting prod by clicking the wrong job |
+| 5 | Termination protection | Deleting prod from the console or CLI |
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Protection outside the pipeline | Covers the console and CLI too |
+| Self-healing | Every prod deploy turns it back on, even if someone turned it off |
+| Deliberate unlock | Only a confirmed destroy job turns it off, with the person's name in the log |
+| Free | No cost |
+
+### Other options
+| Option | How it works | Why not (now) |
+|---|---|---|
+| Stack policy | Blocks updates that replace or delete chosen resources inside the stack | Complements termination protection; added with stateful products (data) |
+| `DeletionPolicy: Retain` | Keeps a resource when its stack is deleted | Used for data (DynamoDB, S3), not networks |
+| IAM deny on `DeleteStack` for prod | A policy denies deletes of `pfp-prod-*` | Would also block the confirmed destroy job; harder to operate |
+| AWS Config rule | Alerts when a prod stack has protection off | Good detective control in a multi-account setup |
+| Service control policy (AWS Organizations) | Organisation-wide deny | Needs AWS Organizations |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `AccessDenied ... UpdateTerminationProtection` | Deploy role missing the action | Step 11 bootstrap update |
+| "Stack cannot be deleted while TerminationProtection is enabled" | Expected for prod | Use the destroy job with `CONFIRM_DESTROY` |
+| prod not locked after a "no changes" run | `protect_stack` only called after execute | Call it on the "no changes" path too (done) |
+| Delete failed after unlock | A resource could not be deleted; the stack is now unlocked | The next prod deploy locks it again; fix the cause and rerun the destroy |
+
+### Interview answer
+> "Prod has five layers: manual approval, a required preprod run, the change-set safety check, a typed confirmation to delete, and CloudFormation termination protection. The first four live in the pipeline; termination protection lives in AWS, so it also stops a delete from the console or CLI. The pipeline turns it on after every prod deploy, including no-change runs, and only a destroy job that passed the typed confirmation can turn it off, which is logged with the person's name. It needed one extra permission on the deploy role, which we added through the bootstrap update."
+
+---
+
 ## Concepts
 
 ### Who deploys what
@@ -1375,3 +1574,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q28. How do EKS nodes pull images without internet access?**
 > Images live in ECR. Nodes need the `ecr.api` and `ecr.dkr` interface endpoints for authentication and the registry API, and the S3 gateway endpoint because ECR stores image layers in S3. They also need `ec2`, `eks` and `sts` endpoints to join the cluster. Nothing comes from Docker Hub; dependencies are baked into images in the GitLab pipeline.
+
+**Q29. How do you change the permissions of your pipeline itself?**
+> Not through the pipeline. Its roles live in a separate bootstrap stack and neither role has IAM rights, so the pipeline can't escalate. A change goes through a merge request, then an administrator creates a change set, checks it only modifies policies with no replacement, applies it, and verifies with the IAM policy simulator. At larger scale that becomes a separate bootstrap pipeline owned by the platform team.
+
+**Q30. What is the difference between termination protection, a stack policy and DeletionPolicy?**
+> Termination protection stops the whole stack from being deleted. A stack policy stops chosen resources from being replaced or deleted during a stack update. `DeletionPolicy: Retain` keeps a resource, such as a table or bucket, when its stack is deleted. We use termination protection on prod stacks and Retain on stateful resources.
+
+**Q31. How do you prove a least-privilege change worked?**
+> With the IAM policy simulator: `simulate-principal-policy` against the role, for the new actions and for the ones we removed. New actions return allowed, removed ones implicitDeny, and anything we never granted, such as `iam:CreateRole`, stays denied. It's read-only, so it's safe to run any time.
