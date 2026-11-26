@@ -11,7 +11,9 @@
 #           maintainer clicks it. Environments are created on demand.
 # destroy:  manual only, from main. Deletes a stack through the pipeline so every
 #           removal is recorded; reuses the .cfn-destroy template below. Each destroy
-#           job is its environment's "Stop" action. dev and prod also need CONFIRM_DESTROY.
+#           job is its environment's "Stop" action. dev and prod also need CONFIRM_DESTROY;
+#           prod also has AWS termination protection (on after deploy, off only in a
+#           confirmed destroy).
 #
 # Required CI/CD variables (Settings -> CI/CD -> Variables, all "Protected"):
 #   AWS_ROLE_ARN            deploy role from the bootstrap stack
@@ -117,6 +119,17 @@ validate:parameters:
     - |
       CHANGE_SET="gitlab-${CI_PIPELINE_ID}-${CI_JOB_ID}"
 
+      # Termination protection (prod): AWS itself refuses to delete the stack, from the
+      # pipeline, the console or the CLI, until it is turned off on purpose.
+      # Turned on after every successful deploy of a job that sets TERMINATION_PROTECTION=true.
+      protect_stack() {
+        if [ "${TERMINATION_PROTECTION:-false}" = "true" ]; then
+          aws cloudformation update-termination-protection --enable-termination-protection \
+            --stack-name "$STACK_NAME" > /dev/null
+          echo "Termination protection: ON for $STACK_NAME"
+        fi
+      }
+
       # 2. Create the plan (change set). CREATE for a new stack (or one still waiting for
       #    its first change set), UPDATE for an existing one.
       STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
@@ -145,6 +158,7 @@ validate:parameters:
           *"didn't contain changes"*|*"No updates are to be performed"*)
             echo "No changes: stack $STACK_NAME is already up to date."
             aws cloudformation delete-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+            protect_stack
             exit 0 ;;
         esac
         echo "Change set failed: $REASON"
@@ -190,6 +204,7 @@ validate:parameters:
       echo "Stack $STACK_NAME deployed. Outputs:"
       aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
         --query "Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}" --output table
+      protect_stack
 
 # ----------------------------------------------------------------- destroy
 
@@ -220,6 +235,19 @@ validate:parameters:
         echo "Refusing to delete $STACK_NAME: confirmation required. Nothing was deleted."
         echo "Run this job again and set the variable CONFIRM_DESTROY=$STACK_NAME"
         exit 1
+      fi
+      # Termination protection: only a confirmed destroy may turn it off (logged).
+      PROTECTED=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].EnableTerminationProtection" --output text)
+      if [ "$PROTECTED" = "True" ]; then
+        if [ "${REQUIRE_CONFIRMATION:-false}" != "true" ]; then
+          echo "Refusing to delete $STACK_NAME: termination protection is on and this job"
+          echo "has no confirmation guard (REQUIRE_CONFIRMATION). Nothing was deleted."
+          exit 1
+        fi
+        echo "Turning OFF termination protection for $STACK_NAME (confirmed by $GITLAB_USER_LOGIN)"
+        aws cloudformation update-termination-protection --no-enable-termination-protection \
+          --stack-name "$STACK_NAME" > /dev/null
       fi
       echo "Deleting stack $STACK_NAME (status $STATUS), requested by $GITLAB_USER_LOGIN"
       echo "Resources to be deleted:"
@@ -303,6 +331,7 @@ deploy:network:prod:
     STACK_NAME: pfp-prod-network
     TEMPLATE_FILE: products/network/template.yaml
     PARAMETER_FILE: environments/prod/network.json
+    TERMINATION_PROTECTION: "true"   # AWS refuses deletes until a confirmed destroy turns it off
 
 destroy:network:prod:
   extends: .cfn-destroy
