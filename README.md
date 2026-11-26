@@ -2,6 +2,8 @@
 
 Reusable AWS infrastructure managed with AWS CloudFormation and GitLab CI/CD.
 
+**[Infrastructure overview (diagrams)](docs/OVERVIEW.md)** · **[All documents](docs/README.md)** · [Deployment guide](docs/DEPLOYMENT-GUIDE.md)
+
 ## Purpose
 
 This repository contains reusable CloudFormation infrastructure products
