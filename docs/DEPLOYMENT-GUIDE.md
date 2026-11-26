@@ -1056,8 +1056,8 @@ Checks before merging:
 | Scoring Lambda | DynamoDB, S3 | Gateway (free) |
 | | SSM Parameter Store, Secrets Manager | `ssm`, `secretsmanager` |
 | MSK → Lambda trigger (event source mapping runs in the VPC) | Lambda, STS | `lambda`, `sts` |
-| Fraud Investigation Agent | Bedrock (Claude) | `bedrock-runtime` |
-| EKS worker nodes | Pull images, join the cluster, logs | `ecr.api`, `ecr.dkr`, `ec2`, `eks`, `eks-auth`, `sts`, `logs` + S3 gateway (image layers are stored in S3) |
+| Fraud Investigation Agent | Bedrock, Athena, DynamoDB, SNS | None: it runs **outside the VPC** (design decision), protected by its read-only IAM role |
+| EKS worker nodes (private subnets, design decision) | Pull images, join the cluster, logs | `ecr.api`, `ecr.dkr`, `ec2`, `eks`, `eks-auth`, `sts`, `logs` + S3 gateway (image layers are stored in S3) |
 | Risk analytics portal (on EKS) | Athena, Glue catalog, Bedrock | `athena`, `glue`, `bedrock-runtime` |
 | Aurora, MSK brokers | Nothing outside the VPC | None |
 
@@ -1117,7 +1117,8 @@ So endpoints are **not automatically cheaper**: they win on security, on data co
 | NAT instance (an EC2 acting as NAT) | Cheaper, but we would patch, scale and secure it ourselves |
 | Egress proxy or AWS Network Firewall with allow-list | The bank answer when **some** internet is required; more cost and setup than this project needs |
 | IPv6 with an egress-only internet gateway | Free outbound, but many AWS services and tools still expect IPv4 |
-| Run Lambdas outside the VPC | They would reach AWS services over public endpoints without any VPC endpoints, but cannot reach MSK or Aurora in private subnets |
+| Run Lambdas outside the VPC | They reach AWS services over public endpoints without any VPC endpoints, but cannot reach MSK or Aurora in private subnets. **Used for the Investigation Agent**, which only calls AWS services; not possible for the Scoring Lambda, which reads from MSK |
+| EKS worker node in a public subnet | No endpoints needed, but the node has a public IP and internet access. Rejected: the node stays private and uses endpoints |
 
 ### Common problems
 | Problem | Cause | Fix |
