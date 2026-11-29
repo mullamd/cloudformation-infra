@@ -233,10 +233,38 @@ Resources:
       RouteTableId: !Ref PrivateRouteTableB
 
   # ------------------------------------------------ Gateway endpoints (free)
-  # TEMPORARILY REMOVED (fix/INFRA-032): the S3 and DynamoDB gateway endpoints
-  # were deleted by hand in the console on 2026-11-29, but CloudFormation still
-  # listed them. Removing them here lets CloudFormation forget them; the next
-  # merge request adds them back so CloudFormation creates them again.
+  # Private subnets have no route to the internet. S3 and DynamoDB are reached
+  # through these gateway endpoints; other AWS services through the interface
+  # endpoints below. Recreated on 2026-11-29 after a manual console delete:
+  # change pfp-* resources only through Git and the pipeline.
+  S3GatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
+      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-s3-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  DynamoDbGatewayEndpoint:
+    Type: AWS::EC2::VPCEndpoint
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Gateway
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
+      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-dynamodb-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
 
   # ----------------------------- Interface endpoints (optional, off by default)
   # One private network interface per service per Availability Zone, with private
@@ -271,6 +299,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-ec2-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   EcrApiInterfaceEndpoint:   # EKS nodes: ECR authentication and API
     Type: AWS::EC2::VPCEndpoint
@@ -282,6 +316,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-ecr.api-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   EcrDkrInterfaceEndpoint:   # EKS nodes: pull images (layers come through the S3 gateway endpoint)
     Type: AWS::EC2::VPCEndpoint
@@ -293,6 +333,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-ecr.dkr-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   EksInterfaceEndpoint:   # EKS nodes: join the cluster
     Type: AWS::EC2::VPCEndpoint
@@ -304,6 +350,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-eks-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   EksAuthInterfaceEndpoint:   # EKS Pod Identity credentials
     Type: AWS::EC2::VPCEndpoint
@@ -315,6 +367,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-eks-auth-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   StsInterfaceEndpoint:   # EKS nodes and the MSK trigger: temporary credentials
     Type: AWS::EC2::VPCEndpoint
@@ -326,6 +384,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-sts-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   LogsInterfaceEndpoint:   # CloudWatch Logs from private workloads
     Type: AWS::EC2::VPCEndpoint
@@ -337,6 +401,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-logs-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   LambdaInterfaceEndpoint:   # MSK trigger (event source mapping) invokes the scoring Lambda
     Type: AWS::EC2::VPCEndpoint
@@ -348,6 +418,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-lambda-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   SsmInterfaceEndpoint:   # Lambdas and pods read SSM parameters
     Type: AWS::EC2::VPCEndpoint
@@ -359,6 +435,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-ssm-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   SecretsManagerInterfaceEndpoint:   # Lambdas and pods read secrets
     Type: AWS::EC2::VPCEndpoint
@@ -370,6 +452,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-secretsmanager-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   AthenaInterfaceEndpoint:   # Portal: SQL analytics
     Type: AWS::EC2::VPCEndpoint
@@ -381,6 +469,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-athena-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   GlueInterfaceEndpoint:   # Portal: Glue Data Catalog for Athena
     Type: AWS::EC2::VPCEndpoint
@@ -392,6 +486,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-glue-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   BedrockRuntimeInterfaceEndpoint:   # Portal: Ask AI and briefings
     Type: AWS::EC2::VPCEndpoint
@@ -403,6 +503,12 @@ Resources:
       PrivateDnsEnabled: true
       SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
       SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-bedrock-runtime-endpoint"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
 
   # ------------------------------------------- SSM contract for other products
   VpcIdParameter:
