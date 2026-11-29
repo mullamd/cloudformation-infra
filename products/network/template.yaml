@@ -233,24 +233,10 @@ Resources:
       RouteTableId: !Ref PrivateRouteTableB
 
   # ------------------------------------------------ Gateway endpoints (free)
-  # Private subnets have no route to the internet. S3 and DynamoDB are reached
-  # through these gateway endpoints; other AWS services through interface
-  # endpoints (added later, off by default).
-  S3GatewayEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      VpcEndpointType: Gateway
-      ServiceName: !Sub "com.amazonaws.${AWS::Region}.s3"
-      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
-
-  DynamoDbGatewayEndpoint:
-    Type: AWS::EC2::VPCEndpoint
-    Properties:
-      VpcId: !Ref Vpc
-      VpcEndpointType: Gateway
-      ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
-      RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
+  # TEMPORARILY REMOVED (fix/INFRA-032): the S3 and DynamoDB gateway endpoints
+  # were deleted by hand in the console on 2026-11-29, but CloudFormation still
+  # listed them. Removing them here lets CloudFormation forget them; the next
+  # merge request adds them back so CloudFormation creates them again.
 
   # ----------------------------- Interface endpoints (optional, off by default)
   # One private network interface per service per Availability Zone, with private
