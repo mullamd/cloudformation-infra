@@ -10,7 +10,7 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 | Environments | dev, preprod, prod, created and deleted on demand |
 | Running now | `pfp-bootstrap-gitlab-oidc`, `pfp-dev-network` |
 | Monthly cost now | $0 (no NAT gateway, no EC2, no EKS yet) |
-| Progress | Steps 1–11 of 13 done ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Progress | Steps 1–12 of 13 done ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
@@ -151,7 +151,7 @@ flowchart TB
       PRIB["Private subnet 10.10.11.0/24<br/>no internet route"]
     end
     GWE["Gateway endpoints, free<br/>S3, DynamoDB"]
-    IFE["Interface endpoints, Step 12<br/>ECR, STS, SSM, Secrets Manager,<br/>Bedrock... off by default"]
+    IFE["Interface endpoints (13)<br/>ECR, EKS, STS, SSM, Bedrock...<br/>switched on when needed"]
   end
   IGW <--> PUBA
   IGW <--> PUBB
@@ -166,7 +166,7 @@ flowchart TB
   class IFE planned
 ```
 
-The stack publishes five SSM parameters under `/pfp/<env>/network/`: VPC ID, VPC CIDR, private and public subnet IDs, private route table IDs.
+The stack publishes five SSM parameters under `/pfp/<env>/network/` (VPC ID, VPC CIDR, private and public subnet IDs, private route table IDs), plus the endpoint security group ID while interface endpoints are on. Dashed: built in the template, off by default.
 
 ---
 
@@ -194,5 +194,5 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 9 | preprod and prod with manual approval, destroy jobs for all | Done |
 | 10 | Remove the NAT gateway; private subnets use VPC endpoints | Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); prod locked after deploy | Done |
-| 12 | Interface VPC endpoints, off by default | Next |
-| 13 | Platform product: KMS, security groups, IAM roles with a permissions boundary, Secrets Manager | Planned |
+| 12 | Interface VPC endpoints (13), off by default; tested live | Done |
+| 13 | Platform product: KMS, security groups, IAM roles with a permissions boundary, Secrets Manager | Next |
