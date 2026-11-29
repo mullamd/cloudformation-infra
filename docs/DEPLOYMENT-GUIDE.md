@@ -24,8 +24,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 9 | preprod and prod deploy jobs with manual approval, plus destroy jobs for all environments | ✅ Done |
 | 10 | Remove the NAT gateway option from the network product (use VPC endpoints) | ✅ Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); 11b: prod locked after deploy | ✅ Done |
-| 12 | Interface VPC endpoints (instead of NAT), off by default | ⏳ Next |
-| 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | Planned |
+| 12 | Interface VPC endpoints (instead of NAT), off by default; tested live; gateway endpoints restored after a console delete | ✅ Done |
+| 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | ⏳ Next |
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
 
@@ -587,7 +587,7 @@ Modify  PrivateSubnetA  AWS::EC2::Subnet  True
 Stopped without applying. Existing resources are unchanged.
 ```
 
-**To approve an intended replacement or removal:** GitLab → Build → Pipelines → **Run pipeline** → branch `main` → add variable `ALLOW_DESTRUCTIVE_CHANGES` = `true` → Run. The job log records who approved it. Only people allowed to run pipelines on the protected `main` branch can do this.
+**To approve an intended replacement or removal:** GitLab → Build → Pipelines → **Run pipeline** → branch `main` → add variable `ALLOW_DESTRUCTIVE_CHANGES` = `true` → Run. The job log records who approved it. Only people allowed to run pipelines on the protected `main` branch can do this. Full explanation, `true` vs `false`, a decision checklist and real examples: [The ALLOW_DESTRUCTIVE_CHANGES safety switch](#the-allow_destructive_changes-safety-switch).
 
 > **Requires:** Settings → CI/CD → Variables → **Minimum role to use pipeline variables = Maintainer**. New GitLab projects default to "No one allowed", which silently drops every variable typed in the Run pipeline form (found in Step 9).
 
@@ -1334,6 +1334,138 @@ A live test (deploy prod, try to delete it in the console, delete it with confir
 
 ---
 
+## Step 12: Interface VPC endpoints (off by default)
+
+### What
+The network product can now create **interface endpoints**: private network interfaces inside the VPC that let workloads in private subnets call AWS services without internet access. They are **off by default** and switched on per environment only while workloads that need them run.
+
+| Added to `products/network/template.yaml` | Detail |
+|---|---|
+| `EnableInterfaceEndpoints` | `true` / `false`, default `false` |
+| `InterfaceEndpointAzCount` | `1` (dev) or `2` (preprod, prod) Availability Zones |
+| `InterfaceEndpointSecurityGroup` | Allows only TCP 443 from the VPC CIDR |
+| 13 interface endpoints, private DNS on | `ec2`, `ecr.api`, `ecr.dkr`, `eks`, `eks-auth`, `sts`, `logs`, `lambda`, `ssm`, `secretsmanager`, `athena`, `glue`, `bedrock-runtime` |
+| SSM output | `/pfp/<env>/network/endpoint-security-group-id` (only when on) |
+| Name tags on every endpoint | e.g. `pfp-dev-sts-endpoint`, `pfp-dev-s3-endpoint` |
+
+**One endpoint per AWS service, shared by everything in the VPC:**
+
+```mermaid
+flowchart LR
+  subgraph vpc["Dev VPC, private subnet: no internet route"]
+    EKS["EKS node<br/>portal pod inside"]
+    LAM["Scoring Lambda<br/>with MSK trigger"]
+    E1["Node: start and pull<br/>ec2, ecr.api, ecr.dkr, eks"]
+    E2["Portal: data and AI<br/>eks-auth, athena, glue, bedrock-runtime"]
+    E3["Shared by both<br/>sts, logs, ssm, secretsmanager"]
+    E4["MSK trigger<br/>lambda"]
+    E5["Gateway endpoints, free<br/>S3, DynamoDB"]
+  end
+  AWS["AWS services<br/>private AWS network"]
+  AGENT["Investigation agent<br/>outside the VPC"]
+  EKS --> E1
+  EKS --> E2
+  EKS --> E3
+  EKS --> E5
+  LAM --> E3
+  LAM --> E4
+  LAM --> E5
+  E1 --> AWS
+  E2 --> AWS
+  E3 --> AWS
+  E4 --> AWS
+  E5 --> AWS
+  AGENT --> AWS
+```
+
+| Endpoint | Who uses it | What breaks without it |
+|---|---|---|
+| `ec2` | EKS node | Node cannot read its own network details |
+| `ecr.api` | EKS node | Cannot log in to ECR |
+| `ecr.dkr` | EKS node | Cannot pull images (`ImagePullBackOff`); layers come through the S3 gateway endpoint |
+| `eks` | EKS node | Node cannot register with the cluster |
+| `eks-auth` | Portal pod (EKS Pod Identity) | Pod gets no AWS credentials |
+| `sts` | EKS nodes, MSK trigger | No temporary credentials |
+| `logs` | Pods and Lambdas | Logs never reach CloudWatch |
+| `lambda` | MSK trigger (runs in the VPC) | Kafka records never reach the scoring Lambda |
+| `ssm` | Lambdas and pods | Cannot read `/pfp/<env>/...` settings |
+| `secretsmanager` | Lambdas and pods | Cannot read secrets |
+| `athena` | Portal | Dashboards and Ask AI queries fail |
+| `glue` | Portal, through Athena | Athena cannot find table definitions |
+| `bedrock-runtime` | Portal (Ask AI, briefings) | AI features time out |
+
+Rules: one endpoint per service (ECR needs two); one endpoint serves every workload in the VPC; one copy per Availability Zone you choose; nothing outside the VPC needs one (the Investigation Agent).
+
+### Why
+| Reason | Detail |
+|---|---|
+| Private subnets have no internet (Step 10) | Without endpoints, EKS nodes cannot start and the MSK trigger cannot call Lambda |
+| Pay only while used | About $0.01 per endpoint per AZ per hour: ~$0.13/hour in dev (13 × 1 AZ), ~$0.26/hour in preprod and prod (13 × 2) |
+| Same code everywhere | Private DNS makes the normal service names resolve to the endpoints |
+| Availability in production | Two AZs in preprod and prod, so one zone failing does not cut access |
+
+### How
+**1. Merge with endpoints off.** All three parameter files set `EnableInterfaceEndpoints: false`. The dev deploy showed an empty plan: two new parameters, no resources, $0.
+
+**2. Live test in dev (2026-11-29).** A one-line MR set dev to `true`:
+
+| Check | Result |
+|---|---|
+| Plan | 15 × Add (13 endpoints, security group, SSM parameter), nothing removed |
+| Endpoints | All 13 `available`, private DNS on, 1 subnet (`pfp-dev-private-a`, us-east-1a) |
+| Security group | Only TCP 443 from `10.10.0.0/16` |
+| Permissions from Step 11 | Confirmed, including `route53:AssociateVPCWithHostedZone` for private DNS |
+
+**3. Switch off.** A one-line MR set dev back to `false`. The plan was 15 × Remove, so the safety check stopped the pipeline as designed; a new pipeline with `ALLOW_DESTRUCTIVE_CHANGES=true` removed them. CloudTrail shows the deletes made by CloudFormation. The test cost about $0.04.
+
+```powershell
+# Read-only checks used
+aws ec2 describe-vpc-endpoints --region us-east-1 --query "VpcEndpoints[].[Tags[?Key=='Name']|[0].Value,VpcEndpointType,State,PrivateDnsEnabled]" --output table
+aws ec2 describe-vpc-endpoint-services --region us-east-1 --service-names com.amazonaws.us-east-1.sts
+```
+
+**4. Drift found and fixed: gateway endpoints deleted in the console.** During the test the S3 and DynamoDB **gateway** endpoints were missing. CloudTrail showed two `DeleteVpcEndpoints` calls from the AWS console under a person's IAM user, a few minutes before the test. CloudFormation still listed both as `CREATE_COMPLETE`, so it would never recreate them, and **its drift detection reported the stack as in sync**. Fixed through the pipeline:
+
+| MR | Change | Pipeline |
+|---|---|---|
+| 1 | Remove the two gateway endpoints from the template | 2 × Remove, stopped by the safety check, approved with `ALLOW_DESTRUCTIVE_CHANGES=true`; CloudFormation found them already gone and dropped them |
+| 2 | Add them back, plus Name tags on all 15 endpoints | 2 × Add, applied automatically |
+
+Result: `pfp-dev-s3-endpoint` and `pfp-dev-dynamodb-endpoint` available on both private route tables; stack back to 22 resources.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Ready for EKS and MSK | Every endpoint they need exists in the template and is proven to deploy |
+| $0 when idle | One parameter switches them on or off |
+| Least exposure | HTTPS only, from inside the VPC only |
+| Readable | Name tags in the console |
+| Every switch recorded | On and off are merge requests; removals carry a named approval |
+
+### Other options
+| Option | Why not (now) |
+|---|---|
+| Separate switches per group (EKS, MSK, portal) | Cheaper when only one part runs; split later when MSK and EKS exist |
+| Always on | About $95/month in dev for nothing |
+| `Fn::ForEach` loop over a list of services | Shorter template, but needs the `AWS::LanguageExtensions` transform, `CAPABILITY_AUTO_EXPAND` and extra pipeline permissions |
+| Shared endpoints in a central hub VPC | The multi-account answer (Transit Gateway or Route 53 resolver sharing); one VPC here |
+| NAT gateway | Removed on purpose in Step 10 |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| Switching off stops the pipeline | Removing endpoints is a Remove in the plan | Expected: rerun with `ALLOW_DESTRUCTIVE_CHANGES=true` after reading the list |
+| Endpoint created but calls time out | Private DNS off, or the security group does not allow 443 | Private DNS is on in the template; the group allows 443 from the VPC |
+| `AccessDenied` creating the security group or private DNS | Execution role missing permissions | Added in Step 11 |
+| Service name not found | Not every service has an endpoint in every AZ | Check with `describe-vpc-endpoint-services` first (all 13 are in 6 AZs in us-east-1) |
+| Resource deleted in the console, stack still lists it | Drift: CloudFormation does not watch resources between deployments | Remove it from the template (approved), then add it back; never edit `pfp-*` resources by hand |
+| Drift detection says "in sync" although a resource is gone | Drift detection does not report every resource type or deletion | Check CloudTrail for `Delete*` calls not made by CloudFormation |
+
+### Interview answer
+> "Private subnets have no internet, so workloads reach AWS through VPC endpoints: free gateway endpoints for S3 and DynamoDB, and thirteen interface endpoints for the rest, such as ECR, EKS, STS and Bedrock. One endpoint per service is shared by everything in the VPC. They cost about a cent an hour each per zone, so they're a parameter that's off by default and switched on per environment, one zone in dev and two in production. We tested them live: all thirteen came up with private DNS, which also proved the permissions, then we switched them off, and the pipeline's safety check made us approve the removal explicitly. During the test we found someone had deleted the gateway endpoints in the console; CloudFormation's drift check missed it, CloudTrail showed it, and we fixed it through two merge requests instead of clicking it back."
+
+---
+
 ## Concepts
 
 ### Who deploys what
@@ -1428,6 +1560,71 @@ aws cloudformation describe-change-set --change-set-name <name> --stack-name <st
 # Apply it
 aws cloudformation execute-change-set --change-set-name <name> --stack-name <stack>
 ```
+
+### The ALLOW_DESTRUCTIVE_CHANGES safety switch
+
+**What it is.** A pipeline variable that decides whether a deploy job may apply a plan that **removes** or **replaces** existing resources. The deploy job (`.cfn-deploy`) reads the change set before applying it:
+
+```mermaid
+flowchart LR
+  P["Change set<br/>(the plan)"] --> Q{"Any Remove, or<br/>Replacement True<br/>or Conditional?"}
+  Q -- "no: only Add or<br/>in-place Modify" --> A["Apply automatically"]
+  Q -- "yes" --> V{"ALLOW_DESTRUCTIVE_CHANGES"}
+  V -- "false (default)" --> S["Stop.<br/>Nothing changed.<br/>Job fails on purpose"]
+  V -- "true (set by a maintainer)" --> L["Log who approved,<br/>then apply"]
+```
+
+**`false` vs `true`:**
+
+| Value | How it is set | What the job does | Log line |
+|---|---|---|---|
+| `false` | Default. Nothing to set: every merge runs this way | Stops before applying if anything would be removed or replaced; deletes the change set; existing resources unchanged | `Stopped without applying. Existing resources are unchanged.` |
+| `true` | A maintainer runs **New pipeline** on `main` and adds the variable | Applies the plan, including the removals | `ALLOW_DESTRUCTIVE_CHANGES=true was set by <user>: applying.` |
+
+It applies to **that one pipeline run only**. The next merge is back to `false`.
+
+**Why we need it.**
+
+| Without it | With it |
+|---|---|
+| A template mistake (for example a changed VPC CIDR) could delete and recreate the VPC on merge, taking everything inside it down | The job stops and lists exactly what would be removed |
+| A replaced table or bucket means lost data | A person decides, after reading the list |
+| No record of who allowed a deletion | The job log names the approver |
+
+CloudFormation would roll back a *failed* update by itself, but a *successful* update that deletes the wrong thing cannot be undone. This switch protects against the second case.
+
+**How to run it.**
+1. Read the `WARNING: this change set REPLACES or REMOVES existing resources` list in the failed job.
+2. If every line is intended: **Build → Pipelines → New pipeline**, branch `main`, variable `ALLOW_DESTRUCTIVE_CHANGES` = `true`, **Run pipeline**.
+3. Check the log shows the approval line and the stack ends `UPDATE_COMPLETE`.
+
+Requires **Settings → CI/CD → Variables → Minimum role to use pipeline variables = Maintainer** (see Step 9).
+
+**Decision checklist before typing `true`:**
+
+| Question | If the answer is no |
+|---|---|
+| Is every resource in the WARNING list something I meant to remove or replace? | Do not approve. Fix the template |
+| Does any line remove or replace data (table, bucket, database)? | Stop: back up first or use `DeletionPolicy: Retain` |
+| Is anything else still using these resources? | Move that first |
+| Was this plan produced by the merge request I expect? | Check the commit on the pipeline |
+
+**Real uses so far:**
+
+| Date | Plan | Intended? | Decision |
+|---|---|---|---|
+| 2026-11-29 | 15 × Remove: switching interface endpoints off in dev | Yes, to stop their cost | Approved with `true` |
+| 2026-11-29 | 2 × Remove: gateway endpoints already deleted in the console | Yes, so CloudFormation forgets them | Approved with `true` |
+| Any time | `Replace Vpc` or a table, unexpectedly | No | Do not approve; fix the template |
+
+**How it fits with the other safeguards:**
+
+| Safeguard | Protects against | Where |
+|---|---|---|
+| `ALLOW_DESTRUCTIVE_CHANGES` | An update that removes or replaces resources **inside** a stack | Every deploy job |
+| `CONFIRM_DESTROY=<stack name>` | Deleting a **whole stack** (dev, prod) | Destroy jobs |
+| Termination protection | Deleting the prod stack from **anywhere**, including the console | AWS, prod |
+| Automatic rollback | A **failed** update leaving a half-changed stack | CloudFormation |
 
 ### The project prefix (`pfp`)
 
@@ -1583,3 +1780,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q31. How do you prove a least-privilege change worked?**
 > With the IAM policy simulator: `simulate-principal-policy` against the role, for the new actions and for the ones we removed. New actions return allowed, removed ones implicitDeny, and anything we never granted, such as `iam:CreateRole`, stays denied. It's read-only, so it's safe to run any time.
+
+**Q32. Do you need a VPC endpoint for every AWS service?**
+> For every service called from inside the VPC, yes: one interface endpoint per service, and ECR needs two. But one endpoint serves every workload in the VPC, you only create them for services you actually call, and anything running outside the VPC needs none. S3 and DynamoDB use free gateway endpoints instead. Each interface endpoint is billed per Availability Zone, so dev uses one zone and production two.
+
+**Q33. How does your pipeline stop a deployment from deleting resources by accident?**
+> Every deploy reads its change set first. If anything would be removed or replaced, the job stops without applying and lists those resources. A maintainer can approve by rerunning with `ALLOW_DESTRUCTIVE_CHANGES=true`, which applies to that run only and is logged with their name. Plans that only add or modify in place go straight through. We used it to switch off VPC endpoints, and it would block an accidental VPC replacement.
+
+**Q34. What is drift and how did you find and fix it?**
+> Drift is when real resources no longer match what CloudFormation deployed, usually because someone changed them by hand. Someone deleted two gateway endpoints in the console; the stack still listed them, so CloudFormation would never recreate them, and drift detection even reported the stack in sync. CloudTrail showed the console deletes. We fixed it through Git: one merge request removed them from the template so CloudFormation dropped its record, and a second added them back so it created fresh ones. The rule since then: never edit `pfp-*` resources by hand.
