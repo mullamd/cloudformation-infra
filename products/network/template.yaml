@@ -1,8 +1,9 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >-
   Network product: VPC with public and private subnets across two Availability Zones,
-  and free S3 and DynamoDB gateway endpoints. No NAT gateway: private subnets reach
-  AWS services through VPC endpoints, not the internet.
+  free S3 and DynamoDB gateway endpoints, and optional interface endpoints (off by
+  default). No NAT gateway: private subnets reach AWS services through VPC endpoints,
+  not the internet.
   Publishes VPC and subnet IDs to SSM Parameter Store for other products and pipelines.
 
 Metadata:
@@ -12,6 +13,8 @@ Metadata:
         Parameters: [ProjectName, Environment, Owner]
       - Label: {default: "Addressing"}
         Parameters: [VpcCidr, PublicSubnetACidr, PublicSubnetBCidr, PrivateSubnetACidr, PrivateSubnetBCidr]
+      - Label: {default: "Interface endpoints"}
+        Parameters: [EnableInterfaceEndpoints, InterfaceEndpointAzCount]
 
 Parameters:
   ProjectName:
@@ -52,6 +55,23 @@ Parameters:
     Default: 10.10.11.0/24
     AllowedPattern: "^(\\d{1,3}\\.){3}\\d{1,3}/\\d{1,2}$"
     Description: Private subnet CIDR, Availability Zone B.
+  EnableInterfaceEndpoints:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >-
+      Create interface endpoints so private subnets reach AWS services without internet
+      (about $0.01 per endpoint per Availability Zone per hour). Turn on only while
+      workloads such as EKS or MSK run.
+  InterfaceEndpointAzCount:
+    Type: String
+    Default: "1"
+    AllowedValues: ["1", "2"]
+    Description: Availability Zones for interface endpoints (1 for dev, 2 for preprod and prod).
+
+Conditions:
+  CreateInterfaceEndpoints: !Equals [!Ref EnableInterfaceEndpoints, "true"]
+  EndpointsInTwoAzs: !Equals [!Ref InterfaceEndpointAzCount, "2"]
 
 Resources:
   # ------------------------------------------------------------------ VPC
@@ -232,6 +252,172 @@ Resources:
       ServiceName: !Sub "com.amazonaws.${AWS::Region}.dynamodb"
       RouteTableIds: [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]
 
+  # ----------------------------- Interface endpoints (optional, off by default)
+  # One private network interface per service per Availability Zone, with private
+  # DNS so the normal service hostname resolves to it and application code is
+  # unchanged. Only HTTPS from inside the VPC is allowed.
+  InterfaceEndpointSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      GroupDescription: HTTPS from inside the VPC to interface endpoints
+      VpcId: !Ref Vpc
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: !Ref VpcCidr
+          Description: HTTPS from the VPC
+      Tags:
+        - {Key: Name, Value: !Sub "${ProjectName}-${Environment}-endpoints-sg"}
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: Environment, Value: !Ref Environment}
+        - {Key: Owner, Value: !Ref Owner}
+        - {Key: ManagedBy, Value: CloudFormation}
+
+  Ec2InterfaceEndpoint:   # EKS nodes: instance metadata and networking
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ec2"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  EcrApiInterfaceEndpoint:   # EKS nodes: ECR authentication and API
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.api"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  EcrDkrInterfaceEndpoint:   # EKS nodes: pull images (layers come through the S3 gateway endpoint)
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ecr.dkr"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  EksInterfaceEndpoint:   # EKS nodes: join the cluster
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.eks"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  EksAuthInterfaceEndpoint:   # EKS Pod Identity credentials
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.eks-auth"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  StsInterfaceEndpoint:   # EKS nodes and the MSK trigger: temporary credentials
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.sts"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  LogsInterfaceEndpoint:   # CloudWatch Logs from private workloads
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.logs"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  LambdaInterfaceEndpoint:   # MSK trigger (event source mapping) invokes the scoring Lambda
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.lambda"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  SsmInterfaceEndpoint:   # Lambdas and pods read SSM parameters
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.ssm"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  SecretsManagerInterfaceEndpoint:   # Lambdas and pods read secrets
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.secretsmanager"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  AthenaInterfaceEndpoint:   # Portal: SQL analytics
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.athena"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  GlueInterfaceEndpoint:   # Portal: Glue Data Catalog for Athena
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.glue"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
+  BedrockRuntimeInterfaceEndpoint:   # Portal: Ask AI and briefings
+    Type: AWS::EC2::VPCEndpoint
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      VpcId: !Ref Vpc
+      VpcEndpointType: Interface
+      ServiceName: !Sub "com.amazonaws.${AWS::Region}.bedrock-runtime"
+      PrivateDnsEnabled: true
+      SubnetIds: !If [EndpointsInTwoAzs, [!Ref PrivateSubnetA, !Ref PrivateSubnetB], [!Ref PrivateSubnetA]]
+      SecurityGroupIds: [!Ref InterfaceEndpointSecurityGroup]
+
   # ------------------------------------------- SSM contract for other products
   VpcIdParameter:
     Type: AWS::SSM::Parameter
@@ -278,6 +464,16 @@ Resources:
       Description: Private route table IDs (comma-separated)
       Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
 
+  EndpointSecurityGroupIdParameter:
+    Type: AWS::SSM::Parameter
+    Condition: CreateInterfaceEndpoints
+    Properties:
+      Name: !Sub "/${ProjectName}/${Environment}/network/endpoint-security-group-id"
+      Type: String
+      Value: !Ref InterfaceEndpointSecurityGroup
+      Description: Security group of the interface endpoints
+      Tags: {Project: !Ref ProjectName, Environment: !Ref Environment, ManagedBy: CloudFormation}
+
 Outputs:
   VpcId:
     Description: VPC ID
@@ -294,3 +490,10 @@ Outputs:
   PrivateRouteTableIds:
     Description: Private route table IDs
     Value: !Join [",", [!Ref PrivateRouteTableA, !Ref PrivateRouteTableB]]
+  InterfaceEndpointsEnabled:
+    Description: Whether interface endpoints exist
+    Value: !Ref EnableInterfaceEndpoints
+  EndpointSecurityGroupId:
+    Condition: CreateInterfaceEndpoints
+    Description: Security group of the interface endpoints
+    Value: !Ref InterfaceEndpointSecurityGroup

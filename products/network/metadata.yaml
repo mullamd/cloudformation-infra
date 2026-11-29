@@ -2,8 +2,8 @@ name: network
 version: 1.0.0
 description: >-
   VPC with public and private subnets across two Availability Zones, free S3 and
-  DynamoDB gateway endpoints. No NAT gateway: private subnets reach AWS services
-  through VPC endpoints.
+  DynamoDB gateway endpoints, and optional interface endpoints. No NAT gateway:
+  private subnets reach AWS services through VPC endpoints.
 owner: platform-team
 template: template.yaml
 
@@ -19,6 +19,10 @@ parameters:
   PublicSubnetBCidr: Public subnet, Availability Zone B
   PrivateSubnetACidr: Private subnet, Availability Zone A
   PrivateSubnetBCidr: Private subnet, Availability Zone B
+  EnableInterfaceEndpoints: "true | false (default false). Turn on only while EKS or MSK run"
+  InterfaceEndpointAzCount: "1 | 2 (1 for dev, 2 for preprod and prod)"
+
+interface_endpoints: [ec2, ecr.api, ecr.dkr, eks, eks-auth, sts, logs, lambda, ssm, secretsmanager, athena, glue, bedrock-runtime]
 
 ssm_parameters:
   - /<ProjectName>/<Environment>/network/vpc-id
@@ -26,9 +30,11 @@ ssm_parameters:
   - /<ProjectName>/<Environment>/network/private-subnet-ids
   - /<ProjectName>/<Environment>/network/public-subnet-ids
   - /<ProjectName>/<Environment>/network/private-route-table-ids
+  - /<ProjectName>/<Environment>/network/endpoint-security-group-id (only when interface endpoints are on)
 
 cost:
   default: "$0: VPC, subnets, route tables and gateway endpoints are free"
+  with_interface_endpoints: "about $0.13/hour with 1 Availability Zone, $0.26/hour with 2 (13 endpoints at $0.01 each per AZ), plus $0.01/GB"
 
 stack_name: <ProjectName>-<Environment>-network
 
