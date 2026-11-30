@@ -25,7 +25,13 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 10 | Remove the NAT gateway option from the network product (use VPC endpoints) | ✅ Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); 11b: prod locked after deploy | ✅ Done |
 | 12 | Interface VPC endpoints (instead of NAT), off by default; tested live; gateway endpoints restored after a console delete | ✅ Done |
-| 13 | `platform` product (KMS, security groups, IAM roles, Secrets Manager) | ⏳ Next |
+| 12b | Shared CI templates in `ci/` (`ci-v1`) included by every repository; 6 short lines per product | ⏳ Next |
+| 12c | Common tags set by the pipeline; templates keep only Name tags | Planned |
+| 13 | Bootstrap update: permissions boundary and per-repository deploy and execution roles, each limited to its own stacks | Planned |
+| 14 | `payment-fraud-platform/infra/`: KMS key, MSK, data stores, Lambdas, roles; first working payment (MVP) | Planned |
+| 15 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned |
+
+The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
 
 Background concepts used in every step, and interview questions with answers, are at the end: [Concepts](#concepts) and [Interview questions](#interview-questions).
 
@@ -1468,24 +1474,69 @@ Result: `pfp-dev-s3-endpoint` and `pfp-dev-dynamodb-endpoint` available on both 
 
 ## Concepts
 
+### Ownership model: platform team and app teams
+
+**What.** Infrastructure is split by owner. This repository is the **platform repository**: guardrails and the shared foundation. Each application repository owns its own infrastructure in an `infra/` folder and deploys it with its own pipeline, using the shared CI templates.
+
+**The rule.** A resource belongs to **the team that uses it**. It moves to the platform repository only when **two or more teams** need it. **Guardrails** (pipeline roles, the permissions boundary) always stay with the platform team.
+
+| Resource | Used by | Owner |
+|---|---|---|
+| Bootstrap: OIDC provider, per-repository deploy and execution roles | Every pipeline | Platform (guardrail) |
+| Permissions boundary | Caps every project role | Platform (guardrail) |
+| CI templates (`ci/`, versioned `ci-v1`) | Every pipeline | Platform (shared) |
+| Network: VPC, subnets, endpoints | Everyone | Platform (shared) |
+| KMS key for fraud data | Fraud team (the portal only reads, through a grant) | Fraud |
+| MSK (Kafka) | Simulator and scoring Lambda | Fraud |
+| DynamoDB, S3, Glue, Athena, scoring and agent Lambdas | Fraud team writes; the portal reads | Fraud |
+| EKS cluster and node group | Only the portal runs on Kubernetes | Portal |
+| Portal KMS key, ECR repository, pod role | Portal | Portal |
+
+**Why.**
+
+| Reason | Detail |
+|---|---|
+| Matches modern companies | Large banks run a hybrid: a central team owns the landing zone, network and guardrails; app teams self-serve their own resources within them |
+| Faster changes | An app team changes its table and its code in one merge request |
+| Clear ownership | Each repository shows its full stack: infrastructure, image, deployment |
+| Safe self-service | Each pipeline may only touch its own stacks and may only create roles that carry the boundary |
+| Reusable | A new application (for example anti-money-laundering) reuses bootstrap, network and CI templates and adds only its own `infra/` |
+
+**Model A versus model B.**
+
+| | A. Central infrastructure | B. App-owned infrastructure (chosen) |
+|---|---|---|
+| Where an app's table lives | Platform repository | The app's repository |
+| App pipeline permissions | Tiny: push image, update code | Larger, but limited to its own stacks and the boundary |
+| One app change | Two merge requests | One merge request |
+| Pipeline logic | Written once | Written once in `ci/`, included everywhere |
+| Fits | Small teams, strict central control | Many teams, self-service within guardrails |
+
+**Why EKS belongs to the portal and MSK to fraud.** Each has exactly one user today. If a second team needed Kubernetes or the payment stream, that resource would move to the platform repository as a shared service.
+
+**What stays out of scope here.** Separate AWS accounts per application and environment (AWS Organizations, Control Tower) are the production answer for isolation; this project uses one account and isolates by stack names, roles and the boundary.
+
+**Interview answer.** "The platform repository holds only guardrails and shared foundations: the bootstrap with each pipeline's role, the permissions boundary, the network and versioned CI templates. Each app team owns its own infrastructure, including keys and security groups, deployed by its own pipeline using the shared templates. A resource moves to the platform only when a second team needs it. That's why EKS belongs to the portal and Kafka to the fraud team."
+
 ### Who deploys what
 
 Each tool deploys a different kind of thing. Helm cannot create AWS infrastructure, and CloudFormation does not install apps inside Kubernetes.
 
 | Tool | Deploys | Examples | Repository |
 |---|---|---|---|
-| **AWS CloudFormation** | AWS resources (the "building") | VPC, subnets, IAM roles, MSK, DynamoDB, Lambda functions, the EKS cluster itself | `cloudformation-infra` |
+| **AWS CloudFormation** | AWS resources (the "building") | Shared: bootstrap, network. App-owned: MSK, DynamoDB, Lambda functions (fraud); the EKS cluster (portal) | `cloudformation-infra` for shared; each app repository's `infra/` for its own |
 | **AWS CLI** | New code into existing Lambda functions | `aws lambda update-function-code`, publish version, move alias | `payment-fraud-platform` |
 | **Helm** | Applications inside a Kubernetes cluster (the "furniture") | Portal pods, service, config inside EKS | `risk-analytics-portal` |
 
 Order on a new environment:
 
 ```
-1. CloudFormation → network (VPC)                     cloudformation-infra
-2. CloudFormation → platform, data, streaming
-3. CloudFormation → containers (EKS cluster, ECR)     the cluster now exists
-4. AWS CLI        → Lambda code                       payment-fraud-platform
-5. Helm           → portal app into EKS               risk-analytics-portal
+1. CloudFormation → bootstrap (by hand), network                  cloudformation-infra
+2. CloudFormation → fraud key, ECR, MSK, tables, Lambdas          payment-fraud-platform/infra
+   (ECR first, then the first images, then the Lambda functions)
+3. AWS CLI        → Lambda code                                   payment-fraud-platform
+4. CloudFormation → portal key, ECR, EKS cluster, pod role        risk-analytics-portal/infra
+5. Helm           → portal app into EKS                           risk-analytics-portal
 ```
 
 > Analogy: CloudFormation builds the house; Helm moves the furniture in. You cannot move furniture into a house that has not been built.
@@ -1505,9 +1556,9 @@ The **OIDC provider** for `gitlab.com` is created once per AWS account and share
 
 | Role | Repository | Can |
 |---|---|---|
-| `<ProjectName>-gitlab-infra-deploy-role` | `cloudformation-infra` | Drive CloudFormation, pass the execution role |
-| backend deploy role (later) | `payment-fraud-platform` | Push its images to ECR, update its Lambda functions |
-| portal deploy role (later) | `risk-analytics-portal` | Push its image to ECR, deploy to its EKS namespace with Helm |
+| `<ProjectName>-gitlab-infra-deploy-role` | `cloudformation-infra` | Drive CloudFormation on the shared stacks, pass the infra execution role |
+| fraud deploy and execution roles (Step 13) | `payment-fraud-platform` | Deploy its own `pfp-*-fraud-*` stacks, create roles only with the permissions boundary, push its images, update its Lambda functions |
+| portal deploy and execution roles (Step 13) | `risk-analytics-portal` | Deploy its own `pfp-*-portal-*` stacks (including EKS), create roles only with the boundary, push its image, run Helm in its namespace |
 
 ### How CloudFormation is deployed
 

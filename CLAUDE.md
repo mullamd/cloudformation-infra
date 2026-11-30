@@ -1,59 +1,34 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Guidance for Claude Code when working in this repository.
 
-## Project state
+## What this repository is
 
-This repository is early-stage scaffolding. The `products/*/template.yaml` and
-`products/*/metadata.yaml` files exist but are currently empty, and `ci/`, `docs/`,
-`tests/` and `environments/*/` contain only `.gitkeep` placeholders. There is no lint, test, or build tooling
-configured yet — the GitLab CI pipeline (`.gitlab-ci.yml`) has a single
-`validate` stage that only echoes placeholder text. When adding real
-CloudFormation content, also wire up the corresponding CI validation
-(e.g. `cfn-lint`, `aws cloudformation validate-template`) rather than assuming
-it already runs.
+The platform repository of the payment fraud project: guardrails and the shared foundation. It owns `bootstrap/` (GitLab OIDC provider, per-repository deploy and execution roles, permissions boundary), `ci/` (shared pipeline templates) and `products/network/`. Application infrastructure lives in the application repositories (`payment-fraud-platform/infra/`, `risk-analytics-portal/infra/`), not here.
 
-## Purpose
+Ownership rule: a resource belongs to the team that uses it; it comes here only when two or more teams need it. Guardrails always stay here.
 
-Reusable AWS infrastructure managed with AWS CloudFormation and deployed via
-GitLab CI/CD: `GitLab → GitLab CI/CD → AWS CloudFormation → AWS`. Templates
-here are meant to be reused across multiple AWS projects and environments
-(dev, preprod, prod), not tied to a single application. Per-environment
-parameters live in `environments/<env>/`.
+## How changes reach AWS
 
-## Architecture
+- Feature branch, merge request, merge to `main`. Merge request pipelines only validate (yamllint, cfn-lint, parameter JSON, secret detection).
+- On `main`, `deploy:<product>:dev` runs automatically; preprod and prod are manual approval jobs, chained with `needs`.
+- Every deploy creates a change set, prints the plan, and stops if anything would be removed or replaced unless `ALLOW_DESTRUCTIVE_CHANGES=true` is set on a new pipeline by a maintainer.
+- Destroy jobs are manual; dev and prod also need `CONFIRM_DESTROY=<stack name>`; prod has termination protection.
+- `bootstrap/` is never deployed by the pipeline. It is applied by an administrator with a change set (`UsePreviousValue=true` for every parameter, `CAPABILITY_NAMED_IAM`), reviewed before execution.
 
-Infrastructure is organized into **products** under `products/`, each a
-self-contained CloudFormation unit with exactly two files:
+## Conventions
 
-- `template.yaml` — the actual CloudFormation template/resources.
-- `metadata.yaml` — catalog information about the product (for discovery,
-  not deployed infrastructure).
+- Stacks: `pfp-<env>-<product>`; SSM outputs: `/pfp/<env>/<product>/...`.
+- Values live only in `environments/<env>/<product>.json`; templates contain no hard-coded values.
+- Each product has `template.yaml` and a catalog-only `metadata.yaml`.
+- Environments: dev, preprod, prod (VPC ranges 10.10, 10.30, 10.40 /16).
+- No NAT gateway: private subnets reach AWS through gateway and interface endpoints.
+- Never put account IDs, resource IDs, user names or secrets in committed files or docs; use placeholders.
+- Never change `pfp-*` resources in the AWS console; it causes drift.
 
-Current products and their intended scope (per `README.md`):
+## Working style for this project
 
-- `products/network/` — VPC, Subnets, Route Tables, Internet Gateway,
-  VPC Endpoints (no NAT gateway).
-- `products/platform/` — IAM, KMS, SSM Parameter Store, AWS Secrets Manager,
-  Security Groups.
-- `products/data/` — S3, AWS Glue, Lambda, Step Functions, Redshift, Athena,
-  DynamoDB.
-- `products/observability/` — CloudWatch, Log Groups, Alarms, Dashboards,
-  SNS, EventBridge.
-- `products/streaming/` — Amazon MSK (Kafka).
-- `products/containers/` — Amazon EKS, Amazon ECR.
-
-Because `network` and `platform` provide the VPC/subnets and
-security-groups/IAM that other products depend on, build and reason about
-them before `data`, `observability`, `streaming` and `containers`.
-
-## Security conventions
-
-Per `README.md`, infrastructure in this repo follows:
-
-- IAM least privilege.
-- AWS KMS encryption.
-- AWS Secrets Manager for secrets (never hardcode secrets in templates).
-- SSM Parameter Store for non-sensitive configuration.
-- GitLab OIDC for AWS authentication — no long-lived AWS credentials stored
-  in GitLab.
+- List the exact files to create or change and wait for approval before editing.
+- One purpose per merge request.
+- Document each step in `docs/DEPLOYMENT-GUIDE.md` as What, Why, How, Advantages, Other options, Common problems, Interview answer.
+- Validate before committing: yamllint (strict), cfn-lint with each environment's parameter file, and a predicted resource diff.

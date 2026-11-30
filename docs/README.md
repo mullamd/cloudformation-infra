@@ -6,26 +6,27 @@ Every document for the AWS infrastructure, and where to find the rest of the pro
 
 | Document | What it covers |
 |---|---|
-| [Infrastructure overview](OVERVIEW.md) | Diagrams: where this repository fits, the pipeline, roles and permissions, the dev network, environments, progress |
-| [Deployment guide](DEPLOYMENT-GUIDE.md) | Every step in detail: what, why, how, advantages, other options, common problems, interview answers; plus concepts and interview questions |
+| [Infrastructure overview](OVERVIEW.md) | Diagrams: who owns what, the pipeline, roles and permissions, the dev network, environments, progress |
+| [Deployment guide](DEPLOYMENT-GUIDE.md) | Every step in detail: what, why, how, advantages, other options, common problems, interview answers; plus concepts (including the [ownership model](DEPLOYMENT-GUIDE.md#ownership-model-platform-team-and-app-teams)) and interview questions |
 
 ## In this repository
 
 | File | What it covers |
 |---|---|
-| [`README.md`](../README.md) | Purpose, infrastructure products, folder layout, environments |
+| [`README.md`](../README.md) | What this platform repository owns, the ownership rule, who uses it, folder layout, environments |
+| [`CLAUDE.md`](../CLAUDE.md) | Conventions and working rules for AI-assisted changes |
 | [`.gitlab-ci.yml`](../.gitlab-ci.yml) | The pipeline: validate, deploy and destroy jobs, with comments on each part |
-| [`bootstrap/gitlab-oidc.yaml`](../bootstrap/gitlab-oidc.yaml) | GitLab OIDC provider, deploy role and execution role (applied by hand) |
+| [`bootstrap/gitlab-oidc.yaml`](../bootstrap/gitlab-oidc.yaml) | GitLab OIDC provider, deploy role and execution role (applied by hand); per-repository roles and the permissions boundary come in Step 13 |
 | [`products/network/template.yaml`](../products/network/template.yaml) | VPC, subnets, route tables, internet gateway, gateway endpoints, SSM outputs |
 | [`products/network/metadata.yaml`](../products/network/metadata.yaml) | Catalog entry: parameters, SSM outputs, cost, supported environments |
 | [`environments/`](../environments/) | One parameter file per environment and product (the only place values live) |
 
 ## Rest of the project
 
-| Repository | Documents |
-|---|---|
-| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Project overview, architecture, workflow, data contract, environments, cost, notifications, build guide (`docs/`) |
-| [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | Portal README |
+| Repository | Owns | Documents |
+|---|---|---|
+| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Backend code and its own `infra/`: KMS key, MSK, DynamoDB, S3, Athena, Lambdas, ECR, roles | Project overview, architecture, workflow, data contract, environments, cost, notifications, build guide (`docs/`) |
+| [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | Portal code, Helm chart and its own `infra/`: KMS key, EKS, ECR, pod role | Portal README |
 
 ## Keeping documents current
 

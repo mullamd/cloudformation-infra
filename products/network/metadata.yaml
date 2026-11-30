@@ -8,7 +8,7 @@ owner: platform-team
 template: template.yaml
 
 depends_on: []
-used_by: [platform, data, streaming, containers]
+used_by: [payment-fraud-platform, risk-analytics-portal]
 
 parameters:
   ProjectName: Short project name for resource names and SSM prefix (default pfp)
