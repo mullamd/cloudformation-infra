@@ -1,0 +1,250 @@
+# Shared CloudFormation pipeline templates (platform team).
+#
+# Used by every repository that deploys CloudFormation:
+#   cloudformation-infra:    include: [{local: ci/cloudformation.yml}]
+#   application repositories: include: [{project: cloud-engineering-lab1/cloudformation-infra,
+#                                        ref: ci-v1, file: ci/cloudformation.yml}]
+# See ci/README.md. A product needs six one-line jobs, for example:
+#   deploy:network:dev: {extends: .deploy-dev, variables: {PRODUCT: network}}
+#
+# The including pipeline must define the stages "deploy" and "destroy", the global
+# variable INFRA_ROOT ("." here, "infra" in application repositories), and the
+# protected CI/CD variables AWS_ROLE_ARN, CFN_EXECUTION_ROLE_ARN, AWS_DEFAULT_REGION.
+
+# ------------------------------------------------------------------ deploy
+
+# Deploy logic: change set, printed plan, safety check, execute, outputs, prod lock.
+# Jobs do not extend this directly; they use the environment templates at the end.
+.cfn-deploy:
+  stage: deploy
+  image:
+    name: amazon/aws-cli:latest
+    entrypoint: [""]
+  interruptible: false          # never cancel a deployment half-way
+  cache: []
+  id_tokens:
+    GITLAB_OIDC_TOKEN:
+      aud: https://gitlab.com   # must match GitLabAudience in bootstrap/gitlab-oidc.yaml
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH   # deploy from main only
+  before_script:
+    # 1. OIDC: give the AWS CLI GitLab's token; it assumes AWS_ROLE_ARN automatically
+    #    and receives temporary credentials (max 1 hour). No AWS keys are stored.
+    - echo "$GITLAB_OIDC_TOKEN" > /tmp/web-identity-token
+    - export AWS_WEB_IDENTITY_TOKEN_FILE=/tmp/web-identity-token
+    - export AWS_ROLE_SESSION_NAME="gitlab-${CI_PROJECT_NAME}-${CI_PIPELINE_ID}"
+    - echo "Logged in to AWS as:"
+    - aws sts get-caller-identity --query Arn --output text
+  script:
+    - |
+      CHANGE_SET="gitlab-${CI_PIPELINE_ID}-${CI_JOB_ID}"
+
+      # Termination protection (prod): AWS itself refuses to delete the stack, from the
+      # pipeline, the console or the CLI, until it is turned off on purpose.
+      # Turned on after every successful deploy of a job that sets TERMINATION_PROTECTION=true.
+      protect_stack() {
+        if [ "${TERMINATION_PROTECTION:-false}" = "true" ]; then
+          aws cloudformation update-termination-protection --enable-termination-protection \
+            --stack-name "$STACK_NAME" > /dev/null
+          echo "Termination protection: ON for $STACK_NAME"
+        fi
+      }
+
+      # 2. Create the plan (change set). CREATE for a new stack (or one still waiting for
+      #    its first change set), UPDATE for an existing one.
+      STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "NONE")
+      case "$STATUS" in
+        NONE|REVIEW_IN_PROGRESS) TYPE=CREATE ;;
+        *) TYPE=UPDATE ;;
+      esac
+      echo "Current stack status: $STATUS"
+      echo "Creating $TYPE change set for stack $STACK_NAME"
+      aws cloudformation create-change-set \
+        --stack-name "$STACK_NAME" \
+        --change-set-name "$CHANGE_SET" \
+        --change-set-type "$TYPE" \
+        --template-body "file://$TEMPLATE_FILE" \
+        --parameters "file://$PARAMETER_FILE" \
+        --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+        --tags Key=ManagedBy,Value=CloudFormation Key=DeployedBy,Value=gitlab-ci \
+        > /dev/null
+
+      if ! aws cloudformation wait change-set-create-complete \
+          --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"; then
+        REASON=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" \
+          --change-set-name "$CHANGE_SET" --query StatusReason --output text)
+        case "$REASON" in
+          *"didn't contain changes"*|*"No updates are to be performed"*)
+            echo "No changes: stack $STACK_NAME is already up to date."
+            aws cloudformation delete-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+            protect_stack
+            exit 0 ;;
+        esac
+        echo "Change set failed: $REASON"
+        exit 1
+      fi
+
+      # 3. Show the plan in the job log (audit trail).
+      echo "Planned changes:"
+      aws cloudformation describe-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET" \
+        --query "Changes[].ResourceChange.{Action:Action,Resource:LogicalResourceId,Type:ResourceType,Replacement:Replacement}" \
+        --output table
+
+      # 3b. Safety check: never replace or delete existing resources without approval.
+      #     Replacement "True" or "Conditional" means CloudFormation creates a new resource
+      #     and deletes the old one; "Remove" deletes a resource.
+      RISKY=$(aws cloudformation describe-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET" \
+        --query "Changes[?ResourceChange.Action=='Remove' || ResourceChange.Replacement=='True' || ResourceChange.Replacement=='Conditional'].ResourceChange.[Action,LogicalResourceId,ResourceType,Replacement]" \
+        --output text)
+      if [ -n "$RISKY" ] && [ "$RISKY" != "None" ]; then
+        echo "WARNING: this change set REPLACES or REMOVES existing resources:"
+        echo "$RISKY"
+        if [ "${ALLOW_DESTRUCTIVE_CHANGES:-false}" != "true" ]; then
+          echo "Stopped without applying. Existing resources are unchanged."
+          echo "If this is intended, run the pipeline on main again with the variable"
+          echo "ALLOW_DESTRUCTIVE_CHANGES=true (Build -> Pipelines -> Run pipeline)."
+          aws cloudformation delete-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+          exit 1
+        fi
+        echo "ALLOW_DESTRUCTIVE_CHANGES=true was set by $GITLAB_USER_LOGIN: applying."
+      fi
+
+      # 4. Apply the plan and wait until CloudFormation finishes.
+      #    If anything fails, CloudFormation rolls back automatically to the last working
+      #    state; replaced resources are only deleted after the whole update succeeds.
+      aws cloudformation execute-change-set --stack-name "$STACK_NAME" --change-set-name "$CHANGE_SET"
+      if [ "$TYPE" = "CREATE" ]; then
+        aws cloudformation wait stack-create-complete --stack-name "$STACK_NAME"
+      else
+        aws cloudformation wait stack-update-complete --stack-name "$STACK_NAME"
+      fi
+
+      # 5. Show the result.
+      echo "Stack $STACK_NAME deployed. Outputs:"
+      aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].Outputs[].{Key:OutputKey,Value:OutputValue}" --output table
+      protect_stack
+
+# ----------------------------------------------------------------- destroy
+
+# Destroy logic: confirmation, termination protection, delete, failure reasons.
+# Always manual: a person runs it, so the job log records who deleted what and when.
+.cfn-destroy:
+  extends: .cfn-deploy            # same image, OIDC login and main-only rule
+  stage: destroy
+  needs: []                       # can run even if a deploy job failed
+  variables:
+    GIT_STRATEGY: none            # deleting needs no repository files
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: true         # a waiting manual job does not block the pipeline
+  script:
+    - |
+      STATUS=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].StackStatus" --output text 2>/dev/null || echo "NONE")
+      if [ "$STATUS" = "NONE" ]; then
+        echo "Stack $STACK_NAME does not exist - nothing to delete."
+        exit 0
+      fi
+      # Extra guard for important stacks (prod): the person must type the stack name.
+      if [ "${REQUIRE_CONFIRMATION:-false}" = "true" ] && [ "${CONFIRM_DESTROY:-}" != "$STACK_NAME" ]; then
+        echo "Refusing to delete $STACK_NAME: confirmation required. Nothing was deleted."
+        echo "Run this job again and set the variable CONFIRM_DESTROY=$STACK_NAME"
+        exit 1
+      fi
+      # Termination protection: only a confirmed destroy may turn it off (logged).
+      PROTECTED=$(aws cloudformation describe-stacks --stack-name "$STACK_NAME" \
+        --query "Stacks[0].EnableTerminationProtection" --output text)
+      if [ "$PROTECTED" = "True" ]; then
+        if [ "${REQUIRE_CONFIRMATION:-false}" != "true" ]; then
+          echo "Refusing to delete $STACK_NAME: termination protection is on and this job"
+          echo "has no confirmation guard (REQUIRE_CONFIRMATION). Nothing was deleted."
+          exit 1
+        fi
+        echo "Turning OFF termination protection for $STACK_NAME (confirmed by $GITLAB_USER_LOGIN)"
+        aws cloudformation update-termination-protection --no-enable-termination-protection \
+          --stack-name "$STACK_NAME" > /dev/null
+      fi
+      echo "Deleting stack $STACK_NAME (status $STATUS), requested by $GITLAB_USER_LOGIN"
+      echo "Resources to be deleted:"
+      aws cloudformation describe-stack-resources --stack-name "$STACK_NAME" \
+        --query "StackResources[].{Resource:LogicalResourceId,Type:ResourceType}" --output table
+      aws cloudformation delete-stack --stack-name "$STACK_NAME" --role-arn "$CFN_EXECUTION_ROLE_ARN"
+      if ! aws cloudformation wait stack-delete-complete --stack-name "$STACK_NAME"; then
+        echo "Delete FAILED. Most recent failure reasons:"
+        aws cloudformation describe-stack-events --stack-name "$STACK_NAME" \
+          --query "StackEvents[?ResourceStatus=='DELETE_FAILED'].[LogicalResourceId,ResourceStatusReason]" --output table
+        exit 1
+      fi
+      echo "Stack $STACK_NAME deleted."
+
+# ------------------------------------------------------------ environments
+
+# Manual approval gate for preprod and prod: a maintainer clicks the job.
+# allow_failure: false keeps the pipeline "blocked" (waiting) until then.
+.manual-approval:
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+      allow_failure: false
+
+# ------------------------------------------------- naming convention (one place)
+
+# Every name comes from PRODUCT (set by each job), TARGET_ENV (set by the
+# environment templates below) and INFRA_ROOT (set once by the including pipeline).
+.product:
+  variables:
+    STACK_PREFIX: pfp
+    STACK_NAME: $STACK_PREFIX-$TARGET_ENV-$PRODUCT
+    TEMPLATE_FILE: $INFRA_ROOT/products/$PRODUCT/template.yaml
+    PARAMETER_FILE: $INFRA_ROOT/environments/$TARGET_ENV/$PRODUCT.json
+  resource_group: $STACK_PREFIX-$TARGET_ENV-$PRODUCT   # one deploy or delete of a stack at a time
+  environment:
+    name: $TARGET_ENV/$PRODUCT                        # GitLab shows folders: dev/network ...
+
+# ------------------------------------------- environment rules (one place each)
+
+# dev: deploys automatically on main; deleting needs CONFIRM_DESTROY=<stack name>.
+.deploy-dev:
+  extends: [.cfn-deploy, .product]
+  variables:
+    TARGET_ENV: dev
+
+.destroy-dev:
+  extends: [.cfn-destroy, .product]
+  variables:
+    TARGET_ENV: dev
+    REQUIRE_CONFIRMATION: "true"
+  environment:
+    action: stop
+
+# preprod: manual approval; deleting is one click (temporary environment).
+.deploy-preprod:
+  extends: [.cfn-deploy, .product, .manual-approval]
+  variables:
+    TARGET_ENV: preprod
+
+.destroy-preprod:
+  extends: [.cfn-destroy, .product]
+  variables:
+    TARGET_ENV: preprod
+  environment:
+    action: stop
+
+# prod: manual approval; termination protection on after every deploy;
+# deleting needs CONFIRM_DESTROY=<stack name>, then the protection is turned off.
+.deploy-prod:
+  extends: [.cfn-deploy, .product, .manual-approval]
+  variables:
+    TARGET_ENV: prod
+    TERMINATION_PROTECTION: "true"
+
+.destroy-prod:
+  extends: [.cfn-destroy, .product]
+  variables:
+    TARGET_ENV: prod
+    REQUIRE_CONFIRMATION: "true"
+  environment:
+    action: stop
