@@ -10,47 +10,54 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 | Environments | dev, preprod, prod, created and deleted on demand |
 | Running now | `pfp-bootstrap-gitlab-oidc`, `pfp-dev-network` |
 | Monthly cost now | $0 (no NAT gateway, no EC2, no EKS yet) |
-| Progress | Steps 1–12 of 13 done ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Progress | Foundation done: bootstrap, pipeline, network (Steps 1–12). Next: shared CI templates, then app-owned infrastructure ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
-## 1. Where this repository fits
+## 1. Who owns what
 
-All AWS infrastructure is defined here. The application repositories never contain CloudFormation; they read this repository's outputs from SSM Parameter Store.
+This repository is the **platform repository**: guardrails and the shared foundation. Each application team owns its own infrastructure in its own repository, inside those guardrails.
+
+**Ownership rule:** a resource belongs to the team that uses it; it moves to this repository only when two or more teams need it. Guardrails (pipeline roles, the permissions boundary) always stay here.
 
 ```mermaid
-flowchart LR
-  subgraph repos["GitLab repositories"]
-    INFRA["cloudformation-infra<br/>all AWS infrastructure"]
-    APP["payment-fraud-platform<br/>simulator, scoring Lambda,<br/>investigation agent, ML"]
-    UI["risk-analytics-portal<br/>Streamlit, Docker, Helm"]
+flowchart TB
+  subgraph platform["cloudformation-infra: platform team"]
+    BOOT["Bootstrap<br/>OIDC, pipeline roles,<br/>permissions boundary"]
+    CIT["CI templates ci-v1<br/>used by all 3 repos"]
+    NET["Network<br/>VPC, subnets, endpoints"]
   end
-  CI["GitLab CI/CD<br/>OIDC login, no stored AWS keys"]
-  subgraph aws["AWS us-east-1"]
-    direction TB
-    BOOT["Bootstrap stack<br/>OIDC provider + 2 roles"]
-    NET["Network product<br/>VPC, subnets, endpoints"]
-    NEXT["Platform, data, streaming,<br/>containers (planned)"]
-    SSM[("SSM Parameter Store<br/>outputs for other repos")]
+  subgraph fraud["payment-fraud-platform: fraud team"]
+    FK["KMS key"]
+    MSK["MSK (Kafka)"]
+    FD["DynamoDB, S3, Athena"]
+    FL["Scoring + agent Lambdas"]
+    FE["ECR, roles, alarms"]
   end
-  INFRA --> CI
-  APP --> CI
-  UI --> CI
-  CI --> NET
-  CI -.-> NEXT
-  NET --> SSM
+  subgraph portal["risk-analytics-portal: portal team"]
+    PK["KMS key"]
+    EKS["EKS + node group"]
+    PE["ECR repository"]
+    PR["Pod role:<br/>reads fraud data"]
+  end
+  platform --> fraud
+  platform --> portal
 
-  classDef built fill:#d5ecea,stroke:#0d7a73,color:#16232a
-  classDef planned fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
-  class INFRA,CI,BOOT,NET built
-  class NEXT planned
+  classDef shared fill:#d5ecea,stroke:#0d7a73,color:#16232a
+  classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef portalc fill:#faece7,stroke:#993c1d,color:#4a1b0c
+  class BOOT,CIT,NET shared
+  class FK,MSK,FD,FL,FE fraudc
+  class PK,EKS,PE,PR portalc
 ```
 
-| Repository | Owns | Never contains |
+| Repository | Owns | Shared from this repository |
 |---|---|---|
-| `cloudformation-infra` | VPC, IAM roles, KMS, MSK, EKS cluster, data stores | Application code |
-| `payment-fraud-platform` | Backend code, Lambda packages, ML | CloudFormation, Helm |
-| `risk-analytics-portal` | Portal code, Docker image, Helm chart | CloudFormation |
+| `cloudformation-infra` | Bootstrap (OIDC, pipeline roles, permissions boundary), CI templates, network | — |
+| `payment-fraud-platform` | `infra/`: KMS key, MSK, DynamoDB, S3, Glue, Athena, scoring and agent Lambdas, ECR, roles, alarms; plus the backend code | Network, its pipeline roles, the boundary, CI templates |
+| `risk-analytics-portal` | `infra/`: KMS key, EKS cluster and node group, ECR, pod role (read-only on fraud data); plus the portal code and Helm chart | Network, its pipeline roles, the boundary, CI templates |
+
+Each pipeline signs in with its own OIDC role, changes only its own stacks, and can only create IAM roles that carry the permissions boundary. Names and IDs are shared through SSM Parameter Store.
 
 ---
 
@@ -195,4 +202,8 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 10 | Remove the NAT gateway; private subnets use VPC endpoints | Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); prod locked after deploy | Done |
 | 12 | Interface VPC endpoints (13), off by default; tested live | Done |
-| 13 | Platform product: KMS, security groups, IAM roles with a permissions boundary, Secrets Manager | Next |
+| 12b | Shared CI templates in `ci/` (`ci-v1`), 6 short lines per product | Next |
+| 12c | Common tags set by the pipeline, templates keep only Name tags | Planned |
+| 13 | Bootstrap update: permissions boundary and per-repository deploy and execution roles, each limited to its own stacks | Planned |
+| 14 | `payment-fraud-platform/infra/`: KMS, MSK, data, Lambdas, roles; first working payment (MVP) | Planned |
+| 15 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Planned |
