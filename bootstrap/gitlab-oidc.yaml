@@ -211,6 +211,187 @@ Resources:
         - {Key: ManagedBy, Value: CloudFormation}
         - {Key: Purpose, Value: cloudformation-execution}
 
+  # ---------------------------------------------------------------------------
+  # 4. Permissions boundary: the MAXIMUM any role created by an application team
+  #    can do. A role's real permissions are the overlap of its own policy and
+  #    this boundary. Application execution roles may only create roles that carry
+  #    it (Step 13b). Not listed here = not possible. EKS cluster and node roles
+  #    are added in a reviewed version when the portal's EKS is built.
+  # ---------------------------------------------------------------------------
+  PermissionsBoundary:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ProjectName}-workload-boundary"
+      Description: Maximum permissions for every role created by application teams.
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          # ---------------- allowed (only on project resources)
+          - Sid: KafkaOnProjectClusters
+            Effect: Allow
+            Action:
+              - kafka-cluster:Connect
+              - kafka-cluster:DescribeCluster
+              - kafka-cluster:DescribeClusterDynamicConfiguration
+              - kafka-cluster:DescribeTopic
+              - kafka-cluster:CreateTopic
+              - kafka-cluster:ReadData
+              - kafka-cluster:WriteData
+              - kafka-cluster:DescribeGroup
+              - kafka-cluster:AlterGroup
+              - kafka:DescribeClusterV2
+              - kafka:GetBootstrapBrokers
+            Resource:
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-*/*"
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/${ProjectName}-*/*"
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:group/${ProjectName}-*/*"
+          - Sid: DynamoDbOnProjectTables
+            Effect: Allow
+            Action:
+              - dynamodb:GetItem
+              - dynamodb:BatchGetItem
+              - dynamodb:Query
+              - dynamodb:Scan
+              - dynamodb:PutItem
+              - dynamodb:UpdateItem
+              - dynamodb:DeleteItem
+              - dynamodb:BatchWriteItem
+              - dynamodb:ConditionCheckItem
+              - dynamodb:DescribeTable
+              - dynamodb:DescribeStream
+              - dynamodb:GetRecords
+              - dynamodb:GetShardIterator
+              - dynamodb:ListStreams
+            Resource: !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-*"  # also covers indexes and streams
+          - Sid: S3OnProjectBuckets
+            Effect: Allow
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+              - s3:AbortMultipartUpload
+              - s3:ListBucket
+              - s3:GetBucketLocation
+            Resource: !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-*"  # buckets and their objects
+          - Sid: InvokeProjectFunctions
+            Effect: Allow
+            Action: lambda:InvokeFunction
+            Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-*"
+          - Sid: AthenaOnProjectWorkgroups
+            Effect: Allow
+            Action:
+              - athena:StartQueryExecution
+              - athena:GetQueryExecution
+              - athena:GetQueryResults
+              - athena:StopQueryExecution
+              - athena:GetWorkGroup
+            Resource: !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ProjectName}-*"
+          - Sid: GlueCatalogRead
+            Effect: Allow
+            Action:
+              - glue:GetDatabase
+              - glue:GetDatabases
+              - glue:GetTable
+              - glue:GetTables
+              - glue:GetPartition
+              - glue:GetPartitions
+              - glue:BatchGetPartition
+            Resource:
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${ProjectName}*"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}*/*"
+          - Sid: BedrockInvokeAndGuardrails
+            Effect: Allow
+            Action:
+              - bedrock:InvokeModel
+              - bedrock:InvokeModelWithResponseStream
+              - bedrock:ApplyGuardrail
+            Resource: "*"
+          - Sid: UseKmsKeysOnly  # key policies decide which keys
+            Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:Encrypt
+              - kms:GenerateDataKey
+              - kms:GenerateDataKeyWithoutPlaintext
+              - kms:ReEncryptFrom
+              - kms:ReEncryptTo
+              - kms:DescribeKey
+            Resource: "*"
+          - Sid: ReadProjectConfiguration
+            Effect: Allow
+            Action:
+              - ssm:GetParameter
+              - ssm:GetParameters
+              - ssm:GetParametersByPath
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*"
+          - Sid: ReadProjectSecrets
+            Effect: Allow
+            Action:
+              - secretsmanager:GetSecretValue
+              - secretsmanager:DescribeSecret
+            Resource: !Sub "arn:${AWS::Partition}:secretsmanager:${AWS::Region}:${AWS::AccountId}:secret:${ProjectName}/*"
+          - Sid: PublishToProjectTopics
+            Effect: Allow
+            Action: sns:Publish
+            Resource: !Sub "arn:${AWS::Partition}:sns:${AWS::Region}:${AWS::AccountId}:${ProjectName}-*"
+          - Sid: LogsAndMetrics
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:CreateLogStream
+              - logs:PutLogEvents
+              - cloudwatch:PutMetricData
+            Resource: "*"
+          - Sid: LambdaInVpcNetworking  # a Lambda in a VPC needs network interfaces
+            Effect: Allow
+            Action:
+              - ec2:CreateNetworkInterface
+              - ec2:DeleteNetworkInterface
+              - ec2:DescribeNetworkInterfaces
+              - ec2:AssignPrivateIpAddresses
+              - ec2:UnassignPrivateIpAddresses
+              - ec2:DescribeSubnets
+              - ec2:DescribeSecurityGroups
+              - ec2:DescribeVpcs
+            Resource: "*"
+          # ---------------- always denied, even if a role's own policy allows it
+          - Sid: DenyIdentityAndAccountChanges
+            Effect: Deny
+            Action:
+              - iam:*
+              - organizations:*
+              - account:*
+            Resource: "*"
+          - Sid: DenyAuditTampering
+            Effect: Deny
+            Action:
+              - cloudtrail:StopLogging
+              - cloudtrail:DeleteTrail
+              - cloudtrail:UpdateTrail
+              - cloudtrail:PutEventSelectors
+            Resource: "*"
+          - Sid: DenyKeyControl
+            Effect: Deny
+            Action:
+              - kms:ScheduleKeyDeletion
+              - kms:DisableKey
+              - kms:PutKeyPolicy
+            Resource: "*"
+          - Sid: DenyGuardrailStacks
+            Effect: Deny
+            Action: cloudformation:*
+            Resource: !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-bootstrap-*/*"
+
+  PermissionsBoundaryArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/shared/bootstrap/permissions-boundary-arn"
+      Type: String
+      Value: !Ref PermissionsBoundary
+      Description: ARN of the permissions boundary every application role must carry
+      Tags: {Project: !Ref ProjectName, ManagedBy: CloudFormation}
+
 Outputs:
   GitLabOidcProviderArn:
     Description: GitLab OIDC identity provider
@@ -221,3 +402,6 @@ Outputs:
   CloudFormationExecutionRoleArn:
     Description: Passed to CloudFormation with --role-arn
     Value: !GetAtt CloudFormationExecutionRole.Arn
+  PermissionsBoundaryArn:
+    Description: Permissions boundary every application role must carry (also in SSM)
+    Value: !Ref PermissionsBoundary
