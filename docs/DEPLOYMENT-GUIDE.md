@@ -25,9 +25,9 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 10 | Remove the NAT gateway option from the network product (use VPC endpoints) | ✅ Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); 11b: prod locked after deploy | ✅ Done |
 | 12 | Interface VPC endpoints (instead of NAT), off by default; tested live; gateway endpoints restored after a console delete | ✅ Done |
-| 12b | Shared CI templates in `ci/` (`ci-v1`) included by every repository; 6 short lines per product | ⏳ Next |
-| 12c | Common tags set by the pipeline; templates keep only Name tags | Planned |
-| 13 | Bootstrap update: permissions boundary and per-repository deploy and execution roles, each limited to its own stacks | Planned |
+| 12b | Shared CI templates in `ci/` (`ci-v1`) included by every repository; 6 short lines per product | ✅ Done |
+| 12c | Common tags set by the pipeline; templates keep only Name tags | Later (after the MVP) |
+| 13 | Bootstrap update: permissions boundary and per-repository deploy and execution roles, each limited to its own stacks | ⏳ Next |
 | 14 | `payment-fraud-platform/infra/`: KMS key, MSK, data stores, Lambdas, roles; first working payment (MVP) | Planned |
 | 15 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned |
 
@@ -1472,6 +1472,130 @@ Result: `pfp-dev-s3-endpoint` and `pfp-dev-dynamodb-endpoint` available on both 
 
 ---
 
+## Step 12b: Shared CI templates (one set of rules for every repository)
+
+### What
+The deploy and destroy logic moved out of `.gitlab-ci.yml` into **`ci/cloudformation.yml`**, a set of shared GitLab CI templates that every repository uses. A product in any repository is now **six one-line jobs**.
+
+| Template | Purpose |
+|---|---|
+| `.cfn-deploy`, `.cfn-destroy`, `.manual-approval` | The existing logic, moved unchanged: plan, safety switch, apply, prod lock; confirmation, unlock, delete; approval gate |
+| `.product` | **Naming convention in one place**: stack, template, parameter file, resource group and GitLab environment from `PRODUCT`, `TARGET_ENV` and `INFRA_ROOT` |
+| `.deploy-dev`, `.deploy-preprod`, `.deploy-prod` | Environment rules: dev automatic; preprod and prod manual approval; prod termination protection |
+| `.destroy-dev`, `.destroy-preprod`, `.destroy-prod` | dev and prod need `CONFIRM_DESTROY`; preprod one click |
+
+```mermaid
+flowchart TB
+  BASE[".cfn-deploy / .cfn-destroy<br/>plan, safety check, apply, delete"] --> PROD[".product<br/>names from PRODUCT + TARGET_ENV + INFRA_ROOT"]
+  PROD --> DEV["dev rules<br/>automatic; confirm to delete"]
+  PROD --> PRE["preprod rules<br/>approval; one-click delete"]
+  PROD --> PRD["prod rules<br/>approval, lock, confirm"]
+  DEV --> JOBS["Each product: six one-line jobs<br/>network, fraud-base, fraud-data, ..."]
+  PRE --> JOBS
+  PRD --> JOBS
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Model B needs it | Each application repository deploys its own stacks; without shared templates the deploy logic would be copied into every repository and drift apart |
+| Less to type, fewer mistakes | The network section went from 70 lines to 6; names are derived, so a typo like `pfp-dev-netwrok` is impossible |
+| One place per rule | "preprod also needs confirmation" would be one line in `.destroy-preprod`, not an edit in every product |
+| Same guardrails for every team | Every repository gets the same change-set plan, safety switch, approvals and prod lock |
+| Versioned | Application repositories pin the tag `ci-v1` and upgrade when ready |
+
+### How
+**1. One file holds the templates**, included locally here and by project from application repositories:
+
+```yaml
+# cloudformation-infra/.gitlab-ci.yml
+include:
+  - template: Jobs/Secret-Detection.gitlab-ci.yml
+  - local: ci/cloudformation.yml
+
+variables:
+  INFRA_ROOT: "."
+
+deploy:network:dev: {extends: .deploy-dev, variables: {PRODUCT: network}}
+deploy:network:preprod: {extends: .deploy-preprod, variables: {PRODUCT: network}, needs: ["deploy:network:dev"]}
+deploy:network:prod: {extends: .deploy-prod, variables: {PRODUCT: network}, needs: ["deploy:network:preprod"]}
+destroy:network:dev: {extends: .destroy-dev, variables: {PRODUCT: network}}
+destroy:network:preprod: {extends: .destroy-preprod, variables: {PRODUCT: network}}
+destroy:network:prod: {extends: .destroy-prod, variables: {PRODUCT: network}}
+```
+
+```yaml
+# an application repository (later)
+include:
+  - project: cloud-engineering-lab1/cloudformation-infra
+    ref: ci-v1
+    file: ci/cloudformation.yml
+variables:
+  INFRA_ROOT: infra
+```
+
+**2. The naming convention** (`.product`):
+
+```yaml
+.product:
+  variables:
+    STACK_PREFIX: pfp
+    STACK_NAME: $STACK_PREFIX-$TARGET_ENV-$PRODUCT
+    TEMPLATE_FILE: $INFRA_ROOT/products/$PRODUCT/template.yaml
+    PARAMETER_FILE: $INFRA_ROOT/environments/$TARGET_ENV/$PRODUCT.json
+  resource_group: $STACK_PREFIX-$TARGET_ENV-$PRODUCT
+  environment:
+    name: $TARGET_ENV/$PRODUCT
+```
+
+`INFRA_ROOT` is set by the including pipeline as a **global** variable, not in the template: job-level variables override global ones, so a default inside the template would hide the application repository's `infra`.
+
+**3. Proof before merging.** Both pipelines were resolved the way GitLab merges `extends` (hashes merged, everything else replaced) and the six network jobs compared field by field:
+
+| Compared | Result |
+|---|---|
+| Stack names, resource groups, rules, approvals, `needs` | Identical |
+| `before_script` and `script` of deploy and destroy | Identical, byte for byte |
+| `TERMINATION_PROTECTION`, `REQUIRE_CONFIRMATION`, `GIT_STRATEGY` | Identical |
+| GitLab environment | `dev` → `dev/network` (intended); Stop link removed |
+
+**4. Proof after merging.** The merge pipeline ran `deploy:network:dev` from the new templates: CloudTrail shows `CreateChangeSet` from that pipeline's role session, the stack was not updated ("No changes"), and the change set was cleaned up. GitLab accepted the variables in `resource_group` and the environment name.
+
+**5. Release.** Tag `ci-v1` on `main` (Code → Tags). Application repositories pin it; `cloudformation-infra` itself uses its own branch (`include: local`), so template changes are tested here first.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Reusable across repositories | One file, three repositories, the same rules |
+| Short, readable pipelines | 344 → 102 lines here; six lines per product anywhere |
+| Safe upgrades | Versioned with tags; teams upgrade when ready |
+| Consistent naming | Stacks, files, locks and environments can never disagree |
+| Per-product environment history | GitLab shows `dev/network`, `dev/fraud-base`, ... as folders |
+
+### Other options
+| Option | Why not (now) |
+|---|---|
+| Separate `pipeline-templates` repository | Common in large companies; the platform repository already owns these rules, so one repository is simpler here. Can move later |
+| GitLab CI/CD Components (catalog, typed `inputs`, semantic versions) | GitLab's newest approach; a good next step once the templates are stable |
+| `parallel: matrix` for environments | Fewer lines, but `needs` between matrix jobs is awkward and harder to read |
+| Generated child pipelines | Zero lines per product, but hard to read and debug |
+| Copy the logic into each repository | Copies drift apart; fixes must be made three times |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `TEMPLATE_FILE` points to `/products/...` | `INFRA_ROOT` not set by the including pipeline | Add `INFRA_ROOT` to its global `variables` |
+| Application repository uses the wrong `infra` path | A default `INFRA_ROOT` in the template would override it | Keep `INFRA_ROOT` out of the template (done) |
+| `yamllint` error on `deploy:network:dev:  {` | yamllint allows one space after a colon | Do not align the one-line jobs with extra spaces |
+| Stop button gone from the environment | GitLab cannot build `on_stop` from variables | Run the destroy job; it still marks the environment as stopped |
+| A template change breaks an application pipeline | The repository tracks `main` instead of a tag | Pin `ref: ci-v1`; release changes as `ci-v2` |
+| Include from another project fails | The pipeline user cannot read `cloudformation-infra` | Same GitLab group and at least Reporter access |
+
+### Interview answer
+> "Once each team owned its own infrastructure, we didn't want the deploy logic copied into every repository. The platform repository publishes shared GitLab CI templates: the change-set deploy with its safety check, the destroy job with confirmation and prod lock, a naming convention, and one template per environment with its rules. A product in any repository is six one-line jobs, and every name is derived from the product and environment, so they can't disagree. Application repositories pin a tagged version and upgrade when ready. Before merging we resolved both pipelines and compared the jobs field by field, and after merging the first deploy was a no-change run proven in CloudTrail."
+
+---
+
 ## Concepts
 
 ### Ownership model: platform team and app teams
@@ -1840,3 +1964,9 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q34. What is drift and how did you find and fix it?**
 > Drift is when real resources no longer match what CloudFormation deployed, usually because someone changed them by hand. Someone deleted two gateway endpoints in the console; the stack still listed them, so CloudFormation would never recreate them, and drift detection even reported the stack in sync. CloudTrail showed the console deletes. We fixed it through Git: one merge request removed them from the template so CloudFormation dropped its record, and a second added them back so it created fresh ones. The rule since then: never edit `pfp-*` resources by hand.
+
+**Q35. How do you share CI/CD logic across many repositories without copy-paste?**
+> A platform repository publishes reusable pipeline templates, and every repository includes them, pinned to a tag. Ours hold the CloudFormation deploy with its change-set safety check, the destroy job with confirmation and termination protection, a naming convention, and one template per environment. A product is six short jobs that only say their name. New template versions are tagged, and teams upgrade when they're ready. GitLab's CI/CD Components with typed inputs are the next step.
+
+**Q36. How did you make sure refactoring the pipeline didn't change what it deploys?**
+> We resolved the old and new pipelines the way GitLab merges `extends` and compared each job field by field: stack names, resource groups, rules, `needs`, scripts and variables were identical; only the environment names changed, on purpose. After merging, the first run was a no-change deployment, confirmed by CloudTrail and the stack's last-updated time.
