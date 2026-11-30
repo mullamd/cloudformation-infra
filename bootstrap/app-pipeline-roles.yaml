@@ -1,0 +1,649 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Pipeline roles for ONE application team (reusable). A deploy role for the
+  application repository's GitLab pipeline (OIDC, one branch) and a CloudFormation
+  execution role that may build only that application's resources, named
+  <ProjectName>-<env>-<AppName>-*, and may create IAM roles only with the shared
+  permissions boundary. Deployed once per application by an administrator, for
+  example as stack pfp-bootstrap-fraud. See bootstrap/README.md.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label: {default: "Application"}
+        Parameters: [ProjectName, AppName, GitLabProjectPath, AllowedBranch, GitLabAudience]
+      - Label: {default: "What this application may build"}
+        Parameters: [EnableMsk, EnableLambdaData]
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: pfp
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Project prefix; must match the main bootstrap stack.
+  AppName:
+    Type: String
+    AllowedPattern: "^[a-z][a-z0-9]{1,15}$"
+    Description: Short application name used in every resource name, for example fraud or portal.
+  GitLabProjectPath:
+    Type: String
+    Description: The application repository, for example cloud-engineering-lab1/payment-fraud-platform.
+  AllowedBranch:
+    Type: String
+    Default: main
+    Description: Only pipelines on this branch may use the deploy role.
+  GitLabAudience:
+    Type: String
+    Default: https://gitlab.com
+    Description: Must match the aud of the GitLab ID token (id_tokens in the shared CI templates).
+  EnableMsk:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Allow the application to create Amazon MSK clusters.
+  EnableLambdaData:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: Allow DynamoDB, S3, Glue, Athena, Lambda functions and triggers, Bedrock Guardrails.
+
+Conditions:
+  MskEnabled: !Equals [!Ref EnableMsk, "true"]
+  LambdaDataEnabled: !Equals [!Ref EnableLambdaData, "true"]
+
+Resources:
+  # ---------------------------------------------------------------------------
+  # Deploy role: used BY the application's GitLab pipeline. Drives CloudFormation
+  # on its own stacks only, pushes its own images, updates its own functions.
+  # No IAM permissions.
+  # ---------------------------------------------------------------------------
+  DeployRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-gitlab-${AppName}-deploy-role"
+      Description: !Sub "GitLab pipeline of ${GitLabProjectPath} (OIDC). Own stacks, images and functions only."
+      MaxSessionDuration: 3600
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: GitLabProtectedBranchOnly
+            Effect: Allow
+            Principal:
+              Federated: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:oidc-provider/gitlab.com"
+            Action: sts:AssumeRoleWithWebIdentity
+            Condition:
+              StringEquals:
+                "gitlab.com:aud": !Ref GitLabAudience
+                "gitlab.com:sub": !Sub "project_path:${GitLabProjectPath}:ref_type:branch:ref:${AllowedBranch}"
+      Policies:
+        - PolicyName: deploy-own-stacks
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: OwnStacksOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:CreateChangeSet
+                  - cloudformation:DescribeChangeSet
+                  - cloudformation:ExecuteChangeSet
+                  - cloudformation:DeleteChangeSet
+                  - cloudformation:DescribeStacks
+                  - cloudformation:DescribeStackEvents
+                  - cloudformation:DescribeStackResources
+                  - cloudformation:GetTemplate
+                  - cloudformation:GetTemplateSummary
+                  - cloudformation:DeleteStack
+                  - cloudformation:UpdateTerminationProtection
+                  - cloudformation:DetectStackDrift
+                  - cloudformation:DescribeStackResourceDrifts
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-dev-${AppName}-*/*"
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-preprod-${AppName}-*/*"
+                  - !Sub "arn:${AWS::Partition}:cloudformation:${AWS::Region}:${AWS::AccountId}:stack/${ProjectName}-prod-${AppName}-*/*"
+              - Sid: AccountLevelReadOnly
+                Effect: Allow
+                Action:
+                  - cloudformation:ValidateTemplate
+                  - cloudformation:ListStacks
+                  - cloudformation:DescribeStackDriftDetectionStatus
+                Resource: "*"
+              - Sid: PassOwnExecutionRoleToCloudFormationOnly
+                Effect: Allow
+                Action: iam:PassRole
+                Resource: !Sub "${ExecutionRole.Arn}"
+                Condition:
+                  StringEquals:
+                    "iam:PassedToService": "cloudformation.amazonaws.com"
+              - Sid: ReadProjectParameters
+                Effect: Allow
+                Action:
+                  - ssm:GetParameter
+                  - ssm:GetParameters
+                  - ssm:GetParametersByPath
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*"
+              - Sid: EcrSignIn
+                Effect: Allow
+                Action: ecr:GetAuthorizationToken
+                Resource: "*"
+              - Sid: PushAndPullOwnImages
+                Effect: Allow
+                Action:
+                  - ecr:BatchCheckLayerAvailability
+                  - ecr:InitiateLayerUpload
+                  - ecr:UploadLayerPart
+                  - ecr:CompleteLayerUpload
+                  - ecr:PutImage
+                  - ecr:BatchGetImage
+                  - ecr:GetDownloadUrlForLayer
+                  - ecr:DescribeImages
+                  - ecr:DescribeRepositories
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-dev-${AppName}-*"
+                  - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-preprod-${AppName}-*"
+                  - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-prod-${AppName}-*"
+        - !If
+          - LambdaDataEnabled
+          - PolicyName: update-own-functions
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Sid: UpdateOwnFunctions
+                  Effect: Allow
+                  Action:
+                    - lambda:UpdateFunctionCode
+                    - lambda:PublishVersion
+                    - lambda:UpdateAlias
+                    - lambda:GetAlias
+                    - lambda:GetFunction
+                    - lambda:GetFunctionConfiguration
+                    - lambda:ListVersionsByFunction
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-dev-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-preprod-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-prod-${AppName}-*"
+          - !Ref AWS::NoValue
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: App, Value: !Ref AppName}
+        - {Key: ManagedBy, Value: CloudFormation}
+        - {Key: Purpose, Value: gitlab-ci-deploy}
+
+  # ---------------------------------------------------------------------------
+  # Execution role: used BY CloudFormation to build the application's resources.
+  # Permissions come from the managed policies below, switched on per application.
+  # ---------------------------------------------------------------------------
+  ExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub "${ProjectName}-cfn-${AppName}-execution-role"
+      Description: !Sub "Used only by AWS CloudFormation to build ${AppName} resources."
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: CloudFormationInThisAccountOnly
+            Effect: Allow
+            Principal:
+              Service: cloudformation.amazonaws.com
+            Action: sts:AssumeRole
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+      Tags:
+        - {Key: Project, Value: !Ref ProjectName}
+        - {Key: App, Value: !Ref AppName}
+        - {Key: ManagedBy, Value: CloudFormation}
+        - {Key: Purpose, Value: cloudformation-execution}
+
+  BasePolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Properties:
+      ManagedPolicyName: !Sub "${ProjectName}-${AppName}-exec-base"
+      Description: Keys, repositories, security groups, log groups, parameters and boundary-capped roles for one application.
+      Roles: [!Ref ExecutionRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: WriteOwnParameters
+            Effect: Allow
+            Action:
+              - ssm:PutParameter
+              - ssm:DeleteParameter
+              - ssm:AddTagsToResource
+              - ssm:RemoveTagsFromResource
+              - ssm:ListTagsForResource
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/dev/${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/preprod/${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/prod/${AppName}-*"
+          - Sid: ReadProjectParameters
+            Effect: Allow
+            Action:
+              - ssm:GetParameter
+              - ssm:GetParameters
+              - ssm:GetParametersByPath
+            Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/${ProjectName}/*"
+          - Sid: CreateKeysTaggedForThisApp  # a new key must carry App=<app>
+            Effect: Allow
+            Action:
+              - kms:CreateKey
+              - kms:TagResource
+            Resource: "*"
+            Condition:
+              StringEquals:
+                "aws:RequestTag/App": !Sub "${AppName}"
+          - Sid: ManageAndUseOwnKeysOnly  # tag-based: only keys tagged App=<app>
+            Effect: Allow
+            Action:
+              - kms:DescribeKey
+              - kms:GetKeyPolicy
+              - kms:PutKeyPolicy
+              - kms:GetKeyRotationStatus
+              - kms:EnableKeyRotation
+              - kms:DisableKeyRotation
+              - kms:ListResourceTags
+              - kms:TagResource
+              - kms:UntagResource
+              - kms:UpdateKeyDescription
+              - kms:ScheduleKeyDeletion
+              - kms:CancelKeyDeletion
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:UpdateAlias
+              - kms:CreateGrant
+              - kms:Encrypt
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:GenerateDataKeyWithoutPlaintext
+              - kms:ReEncryptFrom
+              - kms:ReEncryptTo
+            Resource: !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:key/*"
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/App": !Sub "${AppName}"
+          - Sid: OwnKeyAliases
+            Effect: Allow
+            Action:
+              - kms:CreateAlias
+              - kms:DeleteAlias
+              - kms:UpdateAlias
+            Resource:
+              - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:alias/${ProjectName}-dev-${AppName}*"
+              - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:alias/${ProjectName}-preprod-${AppName}*"
+              - !Sub "arn:${AWS::Partition}:kms:${AWS::Region}:${AWS::AccountId}:alias/${ProjectName}-prod-${AppName}*"
+          - Sid: ListKeysAndAliases
+            Effect: Allow
+            Action:
+              - kms:ListAliases
+              - kms:ListKeys
+            Resource: "*"
+          - Sid: OwnRepositories
+            Effect: Allow
+            Action:
+              - ecr:CreateRepository
+              - ecr:DeleteRepository
+              - ecr:DescribeRepositories
+              - ecr:PutLifecyclePolicy
+              - ecr:DeleteLifecyclePolicy
+              - ecr:GetLifecyclePolicy
+              - ecr:SetRepositoryPolicy
+              - ecr:GetRepositoryPolicy
+              - ecr:DeleteRepositoryPolicy
+              - ecr:PutImageScanningConfiguration
+              - ecr:PutImageTagMutability
+              - ecr:TagResource
+              - ecr:UntagResource
+              - ecr:ListTagsForResource
+              - ecr:ListImages
+              - ecr:BatchDeleteImage
+              - ecr:BatchGetImage
+              - ecr:GetDownloadUrlForLayer
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:ecr:${AWS::Region}:${AWS::AccountId}:repository/${ProjectName}-prod-${AppName}-*"
+          - Sid: CreateSecurityGroupsInVpcs
+            Effect: Allow
+            Action: ec2:CreateSecurityGroup
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+          - Sid: CreateTaggedSecurityGroups
+            Effect: Allow
+            Action:
+              - ec2:CreateSecurityGroup
+              - ec2:CreateTags
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
+            Condition:
+              StringEquals:
+                "aws:RequestTag/App": !Sub "${AppName}"
+          - Sid: ChangeOwnSecurityGroupsOnly  # tag-based: only groups tagged App=<app>
+            Effect: Allow
+            Action:
+              - ec2:DeleteSecurityGroup
+              - ec2:AuthorizeSecurityGroupIngress
+              - ec2:RevokeSecurityGroupIngress
+              - ec2:AuthorizeSecurityGroupEgress
+              - ec2:RevokeSecurityGroupEgress
+              - ec2:ModifySecurityGroupRules
+              - ec2:UpdateSecurityGroupRuleDescriptionsIngress
+              - ec2:UpdateSecurityGroupRuleDescriptionsEgress
+              - ec2:CreateTags
+              - ec2:DeleteTags
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/App": !Sub "${AppName}"
+          - Sid: DescribeNetwork
+            Effect: Allow
+            Action: ec2:Describe*
+            Resource: "*"
+          - Sid: OwnLogGroups
+            Effect: Allow
+            Action:
+              - logs:CreateLogGroup
+              - logs:DeleteLogGroup
+              - logs:PutRetentionPolicy
+              - logs:DeleteRetentionPolicy
+              - logs:TagResource
+              - logs:UntagResource
+              - logs:TagLogGroup
+              - logs:UntagLogGroup
+              - logs:ListTagsForResource
+              - logs:ListTagsLogGroup
+              - logs:AssociateKmsKey
+              - logs:DisassociateKmsKey
+            Resource:
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-prod-${AppName}-*"
+          - Sid: DescribeLogGroups
+            Effect: Allow
+            Action: logs:DescribeLogGroups
+            Resource: "*"
+          - Sid: CreateOwnRolesOnlyWithBoundary  # no boundary, no role
+            Effect: Allow
+            Action:
+              - iam:CreateRole
+              - iam:PutRolePermissionsBoundary
+              - iam:PutRolePolicy
+              - iam:DeleteRolePolicy
+              - iam:AttachRolePolicy
+              - iam:DetachRolePolicy
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-prod-${AppName}-*"
+            Condition:
+              StringEquals:
+                "iam:PermissionsBoundary": !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:policy/${ProjectName}-workload-boundary"
+          - Sid: ManageOwnRoles
+            Effect: Allow
+            Action:
+              - iam:GetRole
+              - iam:GetRolePolicy
+              - iam:ListRolePolicies
+              - iam:ListAttachedRolePolicies
+              - iam:ListRoleTags
+              - iam:TagRole
+              - iam:UntagRole
+              - iam:UpdateRole
+              - iam:UpdateRoleDescription
+              - iam:UpdateAssumeRolePolicy
+              - iam:DeleteRole
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-prod-${AppName}-*"
+          - Sid: PassOwnRolesToLambdaOnly
+            Effect: Allow
+            Action: iam:PassRole
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-prod-${AppName}-*"
+            Condition:
+              StringEquals:
+                "iam:PassedToService": "lambda.amazonaws.com"
+          - Sid: NeverRemoveTheBoundary
+            Effect: Deny
+            Action: iam:DeleteRolePermissionsBoundary
+            Resource: "*"
+
+  MskPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: MskEnabled
+    Properties:
+      ManagedPolicyName: !Sub "${ProjectName}-${AppName}-exec-msk"
+      Description: Amazon MSK clusters for one application.
+      Roles: [!Ref ExecutionRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OwnKafkaClusters
+            Effect: Allow
+            Action:
+              - kafka:CreateCluster
+              - kafka:CreateClusterV2
+              - kafka:DeleteCluster
+              - kafka:DescribeCluster
+              - kafka:DescribeClusterV2
+              - kafka:DescribeClusterOperation
+              - kafka:DescribeClusterOperationV2
+              - kafka:GetBootstrapBrokers
+              - kafka:UpdateClusterConfiguration
+              - kafka:UpdateBrokerCount
+              - kafka:UpdateBrokerStorage
+              - kafka:UpdateBrokerType
+              - kafka:UpdateSecurity
+              - kafka:UpdateMonitoring
+              - kafka:UpdateClusterKafkaVersion
+              - kafka:TagResource
+              - kafka:UntagResource
+              - kafka:ListTagsForResource
+            Resource:
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-dev-${AppName}-*/*"
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-preprod-${AppName}-*/*"
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-prod-${AppName}-*/*"
+          - Sid: OwnKafkaConfigurations
+            Effect: Allow
+            Action:
+              - kafka:CreateConfiguration
+              - kafka:DeleteConfiguration
+              - kafka:DescribeConfiguration
+              - kafka:DescribeConfigurationRevision
+              - kafka:UpdateConfiguration
+            Resource:
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:configuration/${ProjectName}-dev-${AppName}-*/*"
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:configuration/${ProjectName}-preprod-${AppName}-*/*"
+              - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:configuration/${ProjectName}-prod-${AppName}-*/*"
+          - Sid: ListKafka
+            Effect: Allow
+            Action:
+              - kafka:ListClusters
+              - kafka:ListClustersV2
+              - kafka:ListConfigurations
+              - kafka:ListKafkaVersions
+            Resource: "*"
+          - Sid: MskServiceLinkedRole
+            Effect: Allow
+            Action: iam:CreateServiceLinkedRole
+            Resource: !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/kafka.amazonaws.com/*"
+            Condition:
+              StringEquals:
+                "iam:AWSServiceName": "kafka.amazonaws.com"
+
+  LambdaDataPolicy:
+    Type: AWS::IAM::ManagedPolicy
+    Condition: LambdaDataEnabled
+    Properties:
+      ManagedPolicyName: !Sub "${ProjectName}-${AppName}-exec-lambda-data"
+      Description: DynamoDB, S3, Glue, Athena, Lambda and Bedrock Guardrails for one application.
+      Roles: [!Ref ExecutionRole]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: OwnTables
+            Effect: Allow
+            Action:
+              - dynamodb:CreateTable
+              - dynamodb:DeleteTable
+              - dynamodb:UpdateTable
+              - dynamodb:DescribeTable
+              - dynamodb:DescribeContinuousBackups
+              - dynamodb:UpdateContinuousBackups
+              - dynamodb:DescribeTimeToLive
+              - dynamodb:UpdateTimeToLive
+              - dynamodb:TagResource
+              - dynamodb:UntagResource
+              - dynamodb:ListTagsOfResource
+              - dynamodb:DescribeKinesisStreamingDestination
+              - dynamodb:DescribeContributorInsights
+              - dynamodb:DescribeStream
+              - dynamodb:ListStreams
+            Resource:
+              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}-prod-${AppName}-*"
+          - Sid: OwnBuckets  # bucket settings only, not objects
+            Effect: Allow
+            Action:
+              - s3:CreateBucket
+              - s3:DeleteBucket
+              - s3:ListBucket
+              - s3:GetBucket*
+              - s3:PutBucket*
+              - s3:DeleteBucketPolicy
+              - s3:GetEncryptionConfiguration
+              - s3:PutEncryptionConfiguration
+              - s3:GetLifecycleConfiguration
+              - s3:PutLifecycleConfiguration
+            Resource:
+              - !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:s3:::${ProjectName}-prod-${AppName}-*"
+          - Sid: OwnGlueCatalog
+            Effect: Allow
+            Action:
+              - glue:CreateDatabase
+              - glue:DeleteDatabase
+              - glue:UpdateDatabase
+              - glue:GetDatabase
+              - glue:CreateTable
+              - glue:DeleteTable
+              - glue:UpdateTable
+              - glue:GetTable
+              - glue:GetTables
+              - glue:TagResource
+              - glue:UntagResource
+              - glue:GetTags
+            Resource:
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${ProjectName}_dev_${AppName}*"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${ProjectName}_preprod_${AppName}*"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/${ProjectName}_prod_${AppName}*"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}_dev_${AppName}*/*"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}_preprod_${AppName}*/*"
+              - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/${ProjectName}_prod_${AppName}*/*"
+          - Sid: OwnAthenaWorkgroups
+            Effect: Allow
+            Action:
+              - athena:CreateWorkGroup
+              - athena:DeleteWorkGroup
+              - athena:UpdateWorkGroup
+              - athena:GetWorkGroup
+              - athena:TagResource
+              - athena:UntagResource
+              - athena:ListTagsForResource
+            Resource:
+              - !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/${ProjectName}-prod-${AppName}-*"
+          - Sid: OwnFunctions
+            Effect: Allow
+            Action:
+              - lambda:CreateFunction
+              - lambda:DeleteFunction
+              - lambda:GetFunction
+              - lambda:GetFunctionConfiguration
+              - lambda:UpdateFunctionConfiguration
+              - lambda:UpdateFunctionCode
+              - lambda:PublishVersion
+              - lambda:ListVersionsByFunction
+              - lambda:CreateAlias
+              - lambda:UpdateAlias
+              - lambda:DeleteAlias
+              - lambda:GetAlias
+              - lambda:AddPermission
+              - lambda:RemovePermission
+              - lambda:GetPolicy
+              - lambda:TagResource
+              - lambda:UntagResource
+              - lambda:ListTags
+              - lambda:PutFunctionConcurrency
+              - lambda:DeleteFunctionConcurrency
+              - lambda:GetFunctionCodeSigningConfig
+              - lambda:GetRuntimeManagementConfig
+            Resource:
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-prod-${AppName}-*"
+          - Sid: TriggersForOwnFunctionsOnly
+            Effect: Allow
+            Action:
+              - lambda:CreateEventSourceMapping
+              - lambda:UpdateEventSourceMapping
+              - lambda:DeleteEventSourceMapping
+            Resource: "*"
+            Condition:
+              ArnLike:
+                "lambda:FunctionArn":
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-dev-${AppName}-*"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-preprod-${AppName}-*"
+                  - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-prod-${AppName}-*"
+          - Sid: ReadTriggers
+            Effect: Allow
+            Action:
+              - lambda:GetEventSourceMapping
+              - lambda:ListEventSourceMappings
+            Resource: "*"
+          - Sid: GuardrailsForTheAgent
+            Effect: Allow
+            Action:
+              - bedrock:CreateGuardrail
+              - bedrock:UpdateGuardrail
+              - bedrock:DeleteGuardrail
+              - bedrock:GetGuardrail
+              - bedrock:CreateGuardrailVersion
+              - bedrock:TagResource
+              - bedrock:UntagResource
+              - bedrock:ListTagsForResource
+            Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:guardrail/*"
+          - Sid: ListGuardrails
+            Effect: Allow
+            Action: bedrock:ListGuardrails
+            Resource: "*"
+
+  # Role ARNs for the application's CI/CD variables (read by an administrator).
+  DeployRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/shared/bootstrap/${AppName}/deploy-role-arn"
+      Type: String
+      Value: !GetAtt DeployRole.Arn
+      Description: Set as AWS_ROLE_ARN in the application repository
+      Tags: {Project: !Ref ProjectName, App: !Ref AppName, ManagedBy: CloudFormation}
+
+  ExecutionRoleArnParameter:
+    Type: AWS::SSM::Parameter
+    Properties:
+      Name: !Sub "/${ProjectName}/shared/bootstrap/${AppName}/execution-role-arn"
+      Type: String
+      Value: !GetAtt ExecutionRole.Arn
+      Description: Set as CFN_EXECUTION_ROLE_ARN in the application repository
+      Tags: {Project: !Ref ProjectName, App: !Ref AppName, ManagedBy: CloudFormation}
+
+Outputs:
+  DeployRoleArn:
+    Description: Set as the AWS_ROLE_ARN CI/CD variable in the application repository
+    Value: !GetAtt DeployRole.Arn
+  ExecutionRoleArn:
+    Description: Set as the CFN_EXECUTION_ROLE_ARN CI/CD variable in the application repository
+    Value: !GetAtt ExecutionRole.Arn
