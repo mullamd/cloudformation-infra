@@ -8,9 +8,9 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 |---|---|
 | AWS region | `us-east-1` |
 | Environments | dev, preprod, prod, created and deleted on demand |
-| Running now | `pfp-bootstrap-gitlab-oidc`, `pfp-dev-network` |
+| Running now | `pfp-bootstrap-gitlab-oidc` (with the permissions boundary), `pfp-bootstrap-fraud` (fraud pipeline roles), `pfp-dev-network` |
 | Monthly cost now | $0 (no NAT gateway, no EC2, no EKS yet) |
-| Progress | Foundation done: bootstrap, pipeline, network, shared CI templates (Steps 1–12b). Next: pipeline roles and permissions boundary, then app-owned infrastructure ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Progress | Foundation done: bootstrap, pipeline, network, shared CI templates, permissions boundary and the fraud team's pipeline roles (Steps 1–13). Next: the fraud team's own infrastructure ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
@@ -204,6 +204,6 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 12 | Interface VPC endpoints (13), off by default; tested live | Done |
 | 12b | Shared CI templates in `ci/` (`ci-v1`), 6 short lines per product | Done |
 | 12c | Common tags set by the pipeline, templates keep only Name tags | Later (after the MVP) |
-| 13 | Bootstrap update: permissions boundary and per-repository deploy and execution roles, each limited to its own stacks | Next |
+| 13 | Permissions boundary and reusable per-application pipeline roles (fraud deployed) | Done |
 | 14 | `payment-fraud-platform/infra/`: KMS, MSK, data, Lambdas, roles; first working payment (MVP) | Planned |
 | 15 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Planned |

@@ -27,8 +27,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 12 | Interface VPC endpoints (instead of NAT), off by default; tested live; gateway endpoints restored after a console delete | ✅ Done |
 | 12b | Shared CI templates in `ci/` (`ci-v1`) included by every repository; 6 short lines per product | ✅ Done |
 | 12c | Common tags set by the pipeline; templates keep only Name tags | Later (after the MVP) |
-| 13 | Bootstrap update: permissions boundary and per-repository deploy and execution roles, each limited to its own stacks | ⏳ Next |
-| 14 | `payment-fraud-platform/infra/`: KMS key, MSK, data stores, Lambdas, roles; first working payment (MVP) | Planned |
+| 13 | Permissions boundary (13a), reusable per-application pipeline roles deployed for fraud (13b), fraud CI/CD variables (13c) | ✅ Done |
+| 14 | `payment-fraud-platform/infra/`: KMS key, MSK, data stores, Lambdas, roles; first working payment (MVP) | ⏳ Next |
 | 15 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned |
 
 The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
@@ -1557,7 +1557,7 @@ variables:
 | Stack names, resource groups, rules, approvals, `needs` | Identical |
 | `before_script` and `script` of deploy and destroy | Identical, byte for byte |
 | `TERMINATION_PROTECTION`, `REQUIRE_CONFIRMATION`, `GIT_STRATEGY` | Identical |
-| GitLab environment | `dev` → `dev/network` (intended); Stop link removed |
+| GitLab environment | `dev` → `dev/network` (intended); `on_stop` removed, but GitLab still shows Stop buttons (see Common problems) |
 
 **4. Proof after merging.** The merge pipeline ran `deploy:network:dev` from the new templates: CloudTrail shows `CreateChangeSet` from that pipeline's role session, the stack was not updated ("No changes"), and the change set was cleaned up. GitLab accepted the variables in `resource_group` and the environment name.
 
@@ -1587,12 +1587,123 @@ variables:
 | `TEMPLATE_FILE` points to `/products/...` | `INFRA_ROOT` not set by the including pipeline | Add `INFRA_ROOT` to its global `variables` |
 | Application repository uses the wrong `infra` path | A default `INFRA_ROOT` in the template would override it | Keep `INFRA_ROOT` out of the template (done) |
 | `yamllint` error on `deploy:network:dev:  {` | yamllint allows one space after a colon | Do not align the one-line jobs with extra spaces |
-| Stop button gone from the environment | GitLab cannot build `on_stop` from variables | Run the destroy job; it still marks the environment as stopped |
+| Stop buttons still appear next to `dev/network`, `preprod/network` | GitLab links the destroy job (`environment: action: stop`) to the environment by name, even without `on_stop` | Nothing to fix: Stop runs the destroy job with the same guards (dev and prod refuse without `CONFIRM_DESTROY`; preprod is one click by design) |
 | A template change breaks an application pipeline | The repository tracks `main` instead of a tag | Pin `ref: ci-v1`; release changes as `ci-v2` |
 | Include from another project fails | The pipeline user cannot read `cloudformation-infra` | Same GitLab group and at least Reporter access |
 
 ### Interview answer
 > "Once each team owned its own infrastructure, we didn't want the deploy logic copied into every repository. The platform repository publishes shared GitLab CI templates: the change-set deploy with its safety check, the destroy job with confirmation and prod lock, a naming convention, and one template per environment with its rules. A product in any repository is six one-line jobs, and every name is derived from the product and environment, so they can't disagree. Application repositories pin a tagged version and upgrade when ready. Before merging we resolved both pipelines and compared the jobs field by field, and after merging the first deploy was a no-change run proven in CloudTrail."
+
+## Step 13: Pipeline roles for application teams and the permissions boundary
+
+### What
+Each application team gets its own way into AWS, inside guardrails. Three parts, all applied by an administrator from a workstation with reviewed change sets:
+
+| Part | Where | Creates |
+|---|---|---|
+| 13a | `bootstrap/gitlab-oidc.yaml` (stack `pfp-bootstrap-gitlab-oidc`) | **Permissions boundary** `pfp-workload-boundary`: the maximum any role created by an application team can do; ARN in SSM `/pfp/shared/bootstrap/permissions-boundary-arn` |
+| 13b | `bootstrap/app-pipeline-roles.yaml`, **reusable**, deployed once per application (stack `pfp-bootstrap-fraud`) | A **deploy role** for the application's pipeline and a **CloudFormation execution role** that may build only that application's resources |
+| 13c | GitLab, `payment-fraud-platform` → Settings → CI/CD | Protected variables `AWS_ROLE_ARN`, `CFN_EXECUTION_ROLE_ARN`, `AWS_DEFAULT_REGION`; pipeline variables for Maintainers |
+
+```mermaid
+flowchart TB
+  OIDC["GitLab OIDC provider<br/>one per account"]
+  OIDC --> IP["infra pipeline"] --> ID["infra deploy role"] --> IE["infra execution role"] --> NET["network"]
+  OIDC --> FP["fraud pipeline<br/>payment-fraud-platform, main"] --> FD["fraud deploy role<br/>pfp-*-fraud-* stacks only"] --> FE["fraud execution role"] --> FR["fraud resources<br/>+ workload roles"]
+  B["Permissions boundary<br/>pfp-workload-boundary"] -. "caps every role created" .-> FR
+
+  classDef existing fill:#f1efe8,stroke:#5f5e5a,color:#2c2c2a
+  classDef fraud fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef guard fill:#d5ecea,stroke:#0d7a73,color:#16232a
+  class OIDC,IP,ID,IE,NET existing
+  class FP,FD,FE,FR fraud
+  class B guard
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Model B cannot start without it | The fraud repository had no way into AWS |
+| Self-service with guardrails | Each team changes only its own stacks; every role it creates is capped |
+| No privilege escalation | A pipeline can never change its own permissions, and an application can never create a role more powerful than the boundary |
+| Reusable | The portal (Step 15) and any future application reuse the same template |
+
+### How
+
+**13a. The permissions boundary.** A role's real permissions are the **overlap** of its own policy and the boundary.
+
+| Allowed (only on `pfp-*` resources where the service supports it) | Always denied |
+|---|---|
+| Kafka (MSK IAM), DynamoDB, S3, Lambda invoke, Athena, Glue read, Bedrock invoke and guardrails, KMS **use**, SSM and Secrets Manager **read**, SNS publish, logs and metrics, VPC networking for Lambda | `iam:*`, `organizations:*`, `account:*`; stopping or changing CloudTrail; scheduling deletion of, disabling or changing the policy of KMS keys; any change to `pfp-bootstrap-*` stacks |
+
+EKS cluster and node roles need many more EC2 and load balancer actions; they are added in a reviewed version of the boundary when the portal's EKS is built.
+
+**13b. Reusable application roles.** Parameters: `AppName`, `GitLabProjectPath`, `AllowedBranch`, and switches `EnableMsk`, `EnableLambdaData`.
+
+| Role | May |
+|---|---|
+| `pfp-gitlab-<app>-deploy-role` (OIDC, one repository, one branch) | Plan, apply and delete its own `pfp-<env>-<app>-*` stacks; pass only its own execution role to CloudFormation; push to its own ECR repositories; update its own Lambda functions; read `/pfp/*`. **No IAM** |
+| `pfp-cfn-<app>-execution-role` (used by CloudFormation) | Build its own resources (managed policies `exec-base`, `exec-msk`, `exec-lambda-data`); manage only KMS keys and security groups **tagged `App=<app>`**; create IAM roles only named `pfp-<env>-<app>-*` **and only with the boundary** (`iam:PermissionsBoundary` condition); removing a boundary is denied |
+
+Two design details:
+
+| Detail | Why |
+|---|---|
+| Resources are scoped to `pfp-dev-<app>-*`, `pfp-preprod-<app>-*`, `pfp-prod-<app>-*`, not `pfp-*-<app>-*` | The looser pattern also matches `pfp-gitlab-fraud-deploy-role`: the execution role could have edited its own pipeline role |
+| KMS keys and security groups are matched by tag (`App=<app>`) | Their IDs are random, so names cannot scope them; tags can |
+
+**Proof before applying** (read-only):
+
+| Check | Result |
+|---|---|
+| IAM Access Analyzer `validate-policy` on the boundary and all five application policies | 0 findings (after removing redundant ARNs and switching an ARN condition to `ArnLike`) |
+| Policy simulator, a role whose own policy is "allow everything" with the boundary | Only project resources allowed; IAM, key deletion, CloudTrail, bootstrap stacks: explicitly denied |
+| Policy simulator, 21 cases on the fraud policies, then 11 on the real roles | All as expected (own vs other stacks, repositories, functions, tables, keys, security groups; roles with and without the boundary; its own pipeline role) |
+
+**Applying** (both from a workstation):
+
+```powershell
+# 13a: update the main bootstrap (plan showed 2 x Add)
+aws cloudformation create-change-set --stack-name pfp-bootstrap-gitlab-oidc --change-set-name step13a-boundary --change-set-type UPDATE --template-body file://bootstrap/gitlab-oidc.yaml --parameters ParameterKey=ProjectName,UsePreviousValue=true ParameterKey=GitLabProjectPath,UsePreviousValue=true ParameterKey=AllowedBranch,UsePreviousValue=true ParameterKey=GitLabAudience,UsePreviousValue=true --capabilities CAPABILITY_NAMED_IAM --region us-east-1
+
+# 13b: create the fraud team's roles (plan showed 7 x Add)
+aws cloudformation create-change-set --stack-name pfp-bootstrap-fraud --change-set-name create --change-set-type CREATE --template-body file://bootstrap/app-pipeline-roles.yaml --parameters ParameterKey=AppName,ParameterValue=fraud ParameterKey=GitLabProjectPath,ParameterValue=cloud-engineering-lab1/payment-fraud-platform ParameterKey=EnableMsk,ParameterValue=true ParameterKey=EnableLambdaData,ParameterValue=true --capabilities CAPABILITY_NAMED_IAM --region us-east-1
+```
+
+Each plan was reviewed, executed, and both bootstrap stacks got **termination protection**. See `bootstrap/README.md`.
+
+**13c. GitLab variables** in `payment-fraud-platform`: the two role ARNs (from the stack outputs or SSM `/pfp/shared/bootstrap/fraud/`) and the region, all **protected**; "Minimum role to use pipeline variables" = Maintainer; "Display pipeline variables" off.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Real self-service | The fraud team deploys its own infrastructure without asking the platform team |
+| Escalation is impossible by design | No IAM on deploy roles; roles only with the boundary; boundary removal denied; own pipeline roles out of reach |
+| Blast radius per team | Names and tags keep each team inside its own resources |
+| Reusable | A new application is one more stack from the same template |
+| Proven, not assumed | Access Analyzer and the policy simulator, before and after applying |
+
+### Other options
+| Option | Why not (now) |
+|---|---|
+| One shared execution role for every application | Any team could change any other team's resources |
+| Give application pipelines IAM permissions without a boundary | A mistaken or malicious template could create an administrator role |
+| Service control policies (AWS Organizations) as the guardrail | The organisation-wide answer; needs AWS Organizations and more than one account |
+| A separate AWS account per application | The strongest isolation and the bank standard; more cost and setup than this project needs |
+| Write each application's roles by hand | Drifts between applications; the reusable template keeps them identical |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `AccessDenied` on `iam:CreateRole` from an application stack | The role has no `PermissionsBoundary`, or its name is not `pfp-<env>-<app>-*` | Set `PermissionsBoundary` from SSM `/pfp/shared/bootstrap/permissions-boundary-arn`; follow the naming rule |
+| A workload role cannot do something its policy allows | The boundary does not allow it | Expected if the action is outside the boundary; extend the boundary through a reviewed bootstrap change |
+| `AccessDenied` managing a KMS key or security group | The resource is not tagged `App=<app>` | Tag keys and security groups with `App` in the template |
+| IAM policy simulator CLI rejects `--permissions-boundary-policy-input-list` | The CLI parses a JSON file as a structure | Pass the policy as a string, or use boto3 |
+| Access Analyzer `SECURITY_WARNING` on a condition | `StringLike` used with an ARN condition key | Use `ArnLike` |
+| Pipeline variables ignored in the new project | "Minimum role to use pipeline variables" defaults to "No one allowed" | Set Maintainer, per project |
+
+### Interview answer
+> "App teams deploy their own infrastructure, so each one gets its own pipeline roles from a reusable bootstrap template: a deploy role trusted only for that repository's main branch, and a CloudFormation execution role that can build only resources named for that app, manage only keys and security groups tagged for it, and create IAM roles only if they carry our permissions boundary. The boundary caps every workload role: project resources only, and never IAM, CloudTrail or key deletion. I scoped names per environment so an app can't edit its own pipeline roles, validated every policy with IAM Access Analyzer, and proved the behaviour with the policy simulator, including a role that asks for everything and still gets only project resources."
 
 ---
 
@@ -1970,3 +2081,15 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q36. How did you make sure refactoring the pipeline didn't change what it deploys?**
 > We resolved the old and new pipelines the way GitLab merges `extends` and compared each job field by field: stack names, resource groups, rules, `needs`, scripts and variables were identical; only the environment names changed, on purpose. After merging, the first run was a no-change deployment, confirmed by CloudTrail and the stack's last-updated time.
+
+**Q37. What is a permissions boundary and when do you use one?**
+> An IAM policy attached to a role that sets the maximum it can ever do; the role's real permissions are the overlap of its own policy and the boundary. We use it when a pipeline is allowed to create roles: the pipeline may only create roles that carry the boundary, so even a mistaken template can't create an administrator. Ours allows project resources only and explicitly denies IAM, CloudTrail changes and key deletion.
+
+**Q38. How do you let application teams create IAM roles safely?**
+> Their CloudFormation execution role may call `iam:CreateRole` only with the condition `iam:PermissionsBoundary` equal to our boundary, only for role names with their prefix, and is denied removing the boundary. Their deploy role has no IAM permissions at all. I also scope names per environment so the pattern can't match the team's own pipeline roles.
+
+**Q39. How do you scope permissions for resources with random IDs, like KMS keys or security groups?**
+> With tags. Creating them requires a request tag such as `App=fraud`, and managing them requires the same resource tag, so a team can only touch keys and security groups it created. It's attribute-based access control.
+
+**Q40. How do you check IAM policies before applying them?**
+> IAM Access Analyzer `validate-policy` for errors, security warnings and redundancies, then the IAM policy simulator for concrete allow and deny cases, including what a role with a boundary can still do when its own policy allows everything. After applying, the same simulator runs against the real roles.
