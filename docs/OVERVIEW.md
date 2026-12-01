@@ -118,27 +118,39 @@ flowchart LR
 
 ## 3. Who is allowed to do what
 
+Every repository's pipeline gets its own way into AWS from the bootstrap stacks, which only an administrator applies with a reviewed change set. Each column can touch only its own stacks, and every role an application team creates is capped by the permissions boundary.
+
 ```mermaid
-flowchart LR
-  ADMIN["Admin laptop<br/>rare, manual,<br/>change set reviewed"] -. "creates and updates roles" .-> BOOT
-  subgraph BOOT["Bootstrap stack"]
-    OIDC["GitLab OIDC provider"]
-    DR["Deploy role<br/>CloudFormation only,<br/>pfp-* stacks, no IAM"]
-    ER["Execution role<br/>used only by CloudFormation,<br/>network, security groups,<br/>SSM /pfp/*"]
+flowchart TB
+  ADMIN["Admin laptop<br/>rare, manual,<br/>change set reviewed"] -. "applies" .-> BOOT
+  subgraph BOOT["Bootstrap stacks (termination protection on)"]
+    OIDC["GitLab OIDC provider<br/>one per account"]
+    BND["Permissions boundary<br/>pfp-workload-boundary"]
   end
-  JOB["GitLab job<br/>main branch only"] -- "ID token" --> STS["AWS STS<br/>1-hour credentials"]
-  STS --> DR
-  DR -- "passes only this role" --> ER
-  DR --> CFN["CloudFormation"]
-  ER --> CFN
-  CFN --> RES["VPC, subnets,<br/>endpoints, SSM outputs"]
+  OIDC --> IJ["cloudformation-infra pipeline<br/>main only"]
+  OIDC --> FJ["payment-fraud-platform pipeline<br/>main only"]
+  OIDC -.-> PJ["risk-analytics-portal pipeline<br/>Step 15"]
+  IJ --> ID["infra deploy role<br/>shared stacks, no IAM"] --> IE["infra execution role"] --> IR["network"]
+  FJ --> FD["fraud deploy role<br/>pfp-*-fraud-* stacks, no IAM"] --> FE["fraud execution role"] --> FR["fraud resources<br/>+ roles with boundary"]
+  PJ -.-> PD["portal deploy role"] -.-> PE["portal execution role"] -.-> PR["portal resources<br/>+ roles with boundary"]
+  BND -. "caps" .-> FR
+  BND -. "caps" .-> PR
+
+  classDef shared fill:#d5ecea,stroke:#0d7a73,color:#16232a
+  classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef later fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
+  class OIDC,BND,IJ,ID,IE,IR shared
+  class FJ,FD,FE,FR fraudc
+  class PJ,PD,PE,PR later
 ```
 
 | Rule | Why |
 |---|---|
 | No AWS keys stored in GitLab | OIDC gives each job credentials that expire after one hour |
-| Only `main` of this project can log in | The role trust policy checks project path and branch |
-| The pipeline cannot change its own permissions | Neither role has IAM rights; only an admin updates the bootstrap |
+| Each role trusts one repository's `main` branch | The trust policy checks project path and branch |
+| No pipeline can change its own permissions | Deploy roles have no IAM rights; only an administrator applies the bootstrap stacks |
+| Application roles always carry the permissions boundary | Execution roles may create roles only with the boundary attached, and removing it is denied |
+| Each team touches only its own resources | Names (`pfp-<env>-<app>-*`) and tags (`App=<app>`) scope every permission |
 | Unused permissions are removed | NAT permissions were removed with the NAT option (Step 11) |
 
 ---
