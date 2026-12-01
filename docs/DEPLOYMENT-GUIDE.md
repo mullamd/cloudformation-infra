@@ -207,6 +207,8 @@ The pipeline's `validate:cloudformation` job lints `bootstrap/*.yaml` as well as
 | One role that both deploys and builds | Simpler: a single role with all permissions | No separation of duties; a pipeline job could create resources directly |
 | Terraform for the bootstrap | Same resources in HCL | Mixes tools; the rest of the repository is CloudFormation |
 
+All seven ways a pipeline can sign in to AWS, and when each fits: [OIDC and the alternatives](#how-a-pipeline-signs-in-to-aws-oidc-and-the-alternatives).
+
 ### Common problems (when deployed in Step 3)
 | Problem | Cause |
 |---|---|
@@ -1709,6 +1711,84 @@ Each plan was reviewed, executed, and both bootstrap stacks got **termination pr
 
 ## Concepts
 
+### What the bootstrap is
+
+**What.** The small set of stacks an administrator applies **by hand** to give each GitLab pipeline its own way into AWS. Everything else is created by pipelines.
+
+**The chicken-and-egg problem.** Every AWS resource is created by a pipeline, but a pipeline can only get into AWS through a role that already exists. That first role cannot be created by the pipeline itself, so a person creates it once. "Bootstrap" means the small first step that makes everything else possible.
+
+```mermaid
+flowchart TB
+  ADMIN["Administrator<br/>workstation, reviewed change set"] --> A["gitlab-oidc.yaml<br/>once per AWS account"]
+  ADMIN --> B["app-pipeline-roles.yaml<br/>once per application team"]
+  A --> IP["infra pipeline can sign in"]
+  B --> FP["fraud pipeline can sign in"]
+  IP --> ALL["Everything else is created by pipelines"]
+  FP --> ALL
+
+  classDef manual fill:#f6e6cc,stroke:#a5620a,color:#16232a
+  classDef guard fill:#d5ecea,stroke:#0d7a73,color:#16232a
+  class ADMIN manual
+  class A,B guard
+```
+
+| File | Stack | Creates |
+|---|---|---|
+| `bootstrap/gitlab-oidc.yaml` | `pfp-bootstrap-gitlab-oidc` (once per account) | GitLab OIDC provider (AWS trusts sign-ins from gitlab.com); the infra team's deploy and execution roles; the permissions boundary |
+| `bootstrap/app-pipeline-roles.yaml` | `pfp-bootstrap-<app>` (once per application team) | That team's deploy role and execution role, from the same reusable template |
+| `bootstrap/README.md` | — | The exact commands an administrator runs |
+
+| Role | Used by | May |
+|---|---|---|
+| Deploy role | The GitLab pipeline | Ask CloudFormation to build its own stacks; no IAM rights, creates nothing directly |
+| Execution role | CloudFormation | Build only that team's resources; any role it creates must carry the boundary |
+
+**Why by hand, on purpose.**
+
+| Reason | Detail |
+|---|---|
+| Chicken and egg | The pipeline cannot create its own way in |
+| No self-escalation | If a pipeline could change the bootstrap it could give itself more power; the boundary even denies changes to `pfp-bootstrap-*` stacks |
+| Rare and important | A few changes a year; a person reviewing the change set is the right control |
+| Still recorded | Templates change through merge requests; only the apply is manual; CloudTrail records it |
+| Protected | Both bootstrap stacks have termination protection |
+
+**History in this project.**
+
+| Step | Change |
+|---|---|
+| 3 | `pfp-bootstrap-gitlab-oidc` created: OIDC provider, infra roles |
+| 11 | Security group permissions added, NAT permissions removed, termination protection allowed |
+| 13a | Permissions boundary added |
+| 13b | `pfp-bootstrap-fraud` created from the reusable template |
+| 15 | `pfp-bootstrap-portal` (planned), same template |
+
+In larger organisations the same job is done by a landing zone (AWS Control Tower, Account Factory) that gives every new account its baseline roles, or by a separate, tightly trusted bootstrap pipeline owned by the platform team.
+
+### How a pipeline signs in to AWS: OIDC and the alternatives
+
+**How OIDC works here.** For every job, GitLab signs a short-lived ID token that says which project and branch is running. AWS checks the signature against the OIDC provider, checks the role's trust policy (this project, branch `main`, audience `https://gitlab.com`) and returns credentials that expire after one hour. Nothing is stored in GitLab.
+
+| # | Method | How it works | Stored credentials | Verdict |
+|---|---|---|---|---|
+| 1 | IAM user access keys in CI/CD variables | Long-lived key pair in GitLab variables | Yes, long-lived | The old way: keys leak through logs, forks and people leaving; manual rotation. Avoid |
+| 2 | Self-hosted runner on EC2 with an instance role | The runner machine has an IAM role | No | Works, but every job on that runner gets the role; a server to run and patch |
+| 3 | Runner on EKS with IRSA or Pod Identity | Each runner pod gets an IAM role | No | Good at scale; needs an always-on cluster |
+| 4 | IAM Roles Anywhere | X.509 certificate from your own certificate authority exchanged for temporary credentials | No long-lived keys; certificates to manage | For on-premises machines that cannot use OIDC |
+| 5 | HashiCorp Vault dynamic secrets | Vault creates short-lived AWS credentials per job | Short-lived | Common where Vault already runs; one more system |
+| 6 | AWS CodePipeline / CodeBuild | CI/CD runs inside AWS with a service role | No | No external sign-in, but deployments leave GitLab |
+| 7 | **GitLab OIDC (chosen)** | Signed per-job token exchanged for one-hour credentials | **Nothing stored** | Modern standard: narrowest trust, nothing to rotate, every sign-in in CloudTrail |
+
+**Why OIDC here.** Trust is per repository and per branch: the fraud deploy role accepts only tokens for `payment-fraud-platform` on `main`, so no other repository, and no feature branch of the same repository, can use it. Access keys cannot express that; whoever holds them can use them from anywhere.
+
+| Situation | Better choice |
+|---|---|
+| The company already runs Vault for all secrets | Vault (5) |
+| Jobs must run inside a private network | Self-hosted runner with an instance role or Pod Identity (2, 3), often combined with OIDC |
+| Data-centre servers (not CI) need AWS access | IAM Roles Anywhere (4) |
+| An AWS-only team | CodePipeline / CodeBuild (6) |
+| Never, if it can be avoided | Long-lived access keys (1) |
+
 ### Ownership model: platform team and app teams
 
 **What.** Infrastructure is split by owner. This repository is the **platform repository**: guardrails and the shared foundation. Each application repository owns its own infrastructure in an `infra/` folder and deploys it with its own pipeline, using the shared CI templates.
@@ -2093,3 +2173,9 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q40. How do you check IAM policies before applying them?**
 > IAM Access Analyzer `validate-policy` for errors, security warnings and redundancies, then the IAM policy simulator for concrete allow and deny cases, including what a role with a boundary can still do when its own policy allows everything. After applying, the same simulator runs against the real roles.
+
+**Q41. What is a bootstrap stack and why is it applied by hand?**
+> It's the small set of stacks that gives each pipeline its way into AWS: the GitLab OIDC trust, each team's deploy and execution roles, and the permissions boundary. A pipeline can't create its own way in, and if it could change these stacks it could give itself more power, so an administrator applies them from a reviewed change set. The templates still go through merge requests, the stacks have termination protection, and the boundary denies any change to them from workloads.
+
+**Q42. What are the alternatives to OIDC for CI/CD access to AWS?**
+> Long-lived IAM access keys in CI variables, which we avoid; self-hosted runners with an EC2 instance role or EKS Pod Identity, useful when jobs must run inside the network; IAM Roles Anywhere with certificates for on-premises machines; Vault issuing short-lived credentials; or AWS CodePipeline. OIDC gives the narrowest trust, one repository and one branch per role, with nothing stored and nothing to rotate.

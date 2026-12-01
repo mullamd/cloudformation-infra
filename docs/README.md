@@ -7,7 +7,7 @@ Every document for the AWS infrastructure, and where to find the rest of the pro
 | Document | What it covers |
 |---|---|
 | [Infrastructure overview](OVERVIEW.md) | Diagrams: who owns what, the pipeline, roles and permissions, the dev network, environments, progress |
-| [Deployment guide](DEPLOYMENT-GUIDE.md) | Every step in detail: what, why, how, advantages, other options, common problems, interview answers; plus concepts (including the [ownership model](DEPLOYMENT-GUIDE.md#ownership-model-platform-team-and-app-teams)) and interview questions |
+| [Deployment guide](DEPLOYMENT-GUIDE.md) | Every step in detail: what, why, how, advantages, other options, common problems, interview answers; plus concepts (including [what the bootstrap is](DEPLOYMENT-GUIDE.md#what-the-bootstrap-is), [OIDC and the alternatives](DEPLOYMENT-GUIDE.md#how-a-pipeline-signs-in-to-aws-oidc-and-the-alternatives) and the [ownership model](DEPLOYMENT-GUIDE.md#ownership-model-platform-team-and-app-teams)) and interview questions |
 
 ## In this repository
 
