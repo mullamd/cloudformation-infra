@@ -16,7 +16,9 @@ Every document for the AWS infrastructure, and where to find the rest of the pro
 | [`README.md`](../README.md) | What this platform repository owns, the ownership rule, who uses it, folder layout, environments |
 | [`CLAUDE.md`](../CLAUDE.md) | Conventions and working rules for AI-assisted changes |
 | [`.gitlab-ci.yml`](../.gitlab-ci.yml) | The pipeline: validate, deploy and destroy jobs, with comments on each part |
-| [`bootstrap/gitlab-oidc.yaml`](../bootstrap/gitlab-oidc.yaml) | GitLab OIDC provider, deploy role and execution role (applied by hand); per-repository roles and the permissions boundary come in Step 13 |
+| [`bootstrap/gitlab-oidc.yaml`](../bootstrap/gitlab-oidc.yaml) | GitLab OIDC provider, infra deploy and execution roles, permissions boundary (applied by hand) |
+| [`bootstrap/app-pipeline-roles.yaml`](../bootstrap/app-pipeline-roles.yaml) | Reusable deploy and execution roles for one application team (deployed as `pfp-bootstrap-fraud`) |
+| [`bootstrap/README.md`](../bootstrap/README.md) | How an administrator applies and updates the bootstrap stacks |
 | [`products/network/template.yaml`](../products/network/template.yaml) | VPC, subnets, route tables, internet gateway, gateway endpoints, SSM outputs |
 | [`products/network/metadata.yaml`](../products/network/metadata.yaml) | Catalog entry: parameters, SSM outputs, cost, supported environments |
 | [`environments/`](../environments/) | One parameter file per environment and product (the only place values live) |
