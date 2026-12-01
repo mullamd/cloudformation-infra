@@ -30,7 +30,9 @@ Every repository's pipeline signs in with its own OIDC role, may only change its
 ```text
 cloudformation-infra/
 ├── bootstrap/
-│   └── gitlab-oidc.yaml        OIDC provider, pipeline roles, permissions boundary
+│   ├── gitlab-oidc.yaml        OIDC provider, infra pipeline roles, permissions boundary
+│   ├── app-pipeline-roles.yaml reusable pipeline roles for one application team (pfp-bootstrap-<app>)
+│   └── README.md               how an administrator applies and updates the bootstrap stacks
 ├── ci/                         shared pipeline templates (ci-v1)
 ├── products/
 │   └── network/
