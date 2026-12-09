@@ -27,7 +27,7 @@ Owned by the platform team. Every repository that deploys CloudFormation uses th
 ```yaml
 include:
   - project: cloud-engineering-lab1/cloudformation-infra
-    ref: ci-v1                          # pin a version; upgrade when ready
+    ref: ci-v2                          # pin a version; upgrade when ready
     file: ci/cloudformation.yml
 
 stages: [validate, deploy, destroy]     # plus your own build, verify ... stages
@@ -64,6 +64,21 @@ To make one product wait for another, add it to `needs`, for example `needs: ["d
 | `ALLOW_DESTRUCTIVE_CHANGES=true` | Approve a plan that removes or replaces resources, after reading the WARNING list. Applies to that pipeline run only |
 | `CONFIRM_DESTROY=<stack name>` | Delete a dev or prod stack |
 
+## Templates that create IAM resources
+
+CloudFormation refuses a template that creates IAM roles or policies (`InsufficientCapabilitiesException`) until the deployer acknowledges it. Set `CAPABILITIES` on the product's deploy jobs:
+
+| Template creates | Set |
+|---|---|
+| IAM roles or policies without a fixed name | `CAPABILITIES: CAPABILITY_IAM` |
+| IAM roles or policies with a fixed name (`RoleName`, `PolicyName`) | `CAPABILITIES: CAPABILITY_NAMED_IAM` |
+
+```yaml
+deploy:fraud-base:dev: {extends: .deploy-dev, variables: {PRODUCT: fraud-base, CAPABILITIES: CAPABILITY_NAMED_IAM}}
+```
+
+The capability is only an acknowledgement. What the stack may actually create is still limited by the execution role and the permissions boundary.
+
 ## Versions
 
 Releases are Git tags on `cloudformation-infra`: `ci-v1`, `ci-v2`, ... Application repositories pin a tag and upgrade when ready, so a change to these templates never breaks every pipeline at once. `cloudformation-infra` itself uses the templates from its own branch (`include: local`), so changes are tested here first.
@@ -71,3 +86,4 @@ Releases are Git tags on `cloudformation-infra`: `ci-v1`, `ci-v2`, ... Applicati
 | Version | Change |
 |---|---|
 | `ci-v1` | First release: deploy and destroy templates, naming convention, environment rules |
+| `ci-v2` | Optional `CAPABILITIES` variable for templates that create IAM resources (added for `fraud-base`). Jobs that don't set it behave exactly as in `ci-v1` |

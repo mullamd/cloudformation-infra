@@ -10,6 +10,10 @@
 # The including pipeline must define the stages "deploy" and "destroy", the global
 # variable INFRA_ROOT ("." here, "infra" in application repositories), and the
 # protected CI/CD variables AWS_ROLE_ARN, CFN_EXECUTION_ROLE_ARN, AWS_DEFAULT_REGION.
+#
+# Optional job variable CAPABILITIES: set it when the template creates IAM resources,
+# for example CAPABILITIES: CAPABILITY_NAMED_IAM for a role with a fixed RoleName.
+# CloudFormation refuses such a template unless the deployer acknowledges it.
 
 # ------------------------------------------------------------------ deploy
 
@@ -67,6 +71,7 @@
         --template-body "file://$TEMPLATE_FILE" \
         --parameters "file://$PARAMETER_FILE" \
         --role-arn "$CFN_EXECUTION_ROLE_ARN" \
+        ${CAPABILITIES:+--capabilities $CAPABILITIES} \
         --tags Key=ManagedBy,Value=CloudFormation Key=DeployedBy,Value=gitlab-ci \
         > /dev/null
 
