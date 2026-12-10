@@ -30,8 +30,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 13 | Permissions boundary (13a), reusable per-application pipeline roles deployed for fraud (13b), fraud CI/CD variables (13c) | ✅ Done |
 | 14 | `fraud-base` in `payment-fraud-platform/infra/`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role; shared templates `ci-v2` (`CAPABILITIES`) | ✅ Done |
 | 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand (▶ / ■); MSK VPC endpoint permission; $20 account budget alert | ✅ Done (proven, then destroyed) |
-| 16 | Backend code: transaction simulator, fraud rules, scoring Lambda image in ECR | ⏳ Next |
-| 17 | `fraud-data`: DynamoDB, S3, Athena; scoring Lambda reads Kafka; first payment scored end to end (**MVP**) | Planned |
+| 16 | Backend code: fraud rules, simulator, scoring Lambda handler (27 tests); scoring image built, smoke-tested and pushed to ECR by the pipeline; OS updates took the scan from 55 findings to 0 | ✅ Done |
+| 17 | `fraud-data`: DynamoDB, S3, Athena; scoring Lambda reads Kafka; simulator Lambda and live feed; first payment scored end to end (**MVP**) | ⏳ Next |
 | 18 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned (after the MVP) |
 
 The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
@@ -1932,6 +1932,105 @@ destroy:fraud-streaming:dev: {extends: .destroy-dev, variables: {PRODUCT: fraud-
 
 ---
 
+## Step 16: Backend code, the fraud rules and the scoring image
+
+### What
+The first **application code**, in `payment-fraud-platform`, and the pipeline that turns it into a container image in ECR. No AWS resources are created; the Lambda that runs the image comes in Step 17.
+
+| Part | Files | What it does |
+|---|---|---|
+| Records | `src/pfp/models.py` | `Payment` and `Decision` (pydantic), exactly as in `docs/DATA-CONTRACT.md`; bad data is rejected |
+| Fraud rules | `src/pfp/rules.py` | Velocity, amount spike, geo mismatch, new device, high-risk merchant. Each rule adds a weight and a reason; the sum is the risk score: APPROVE < 0.40 ≤ REVIEW < 0.80 ≤ BLOCK |
+| Card profiles | `src/pfp/profiles.py` | What is normal for each card (average amount, known devices, last country, recent times); in memory until DynamoDB in Step 17 |
+| Simulator | `src/pfp/simulator.py` | Synthetic payments from 100 cards with three injected fraud patterns: spike, impossible travel, card-testing burst |
+| Lambda handler | `services/scoring/handler.py` | Decodes an MSK batch, scores each payment, rejects a broken record without failing the batch |
+| Tests | `tests/` (27) | Every rule fires and doesn't fire, thresholds, the data contract, a real-shaped MSK event, detection rates on 5,000 payments |
+| Image | `services/scoring/Dockerfile`, `.dockerignore` | AWS Lambda Python 3.12 base image + OS updates + pydantic + our code only |
+| Pipeline | `.gitlab-ci.yml` | `lint:python`, `test:unit`, `build:scoring-image` (merge requests), `build:scoring-image:dev` (main, pushes to ECR) |
+
+```mermaid
+flowchart LR
+  MR["Merge request"] --> L["lint:python<br/>ruff"] --> T["test:unit<br/>27 tests, 97%"] --> B1["build:scoring-image<br/>build + smoke test<br/>no AWS"]
+  MAIN["Merge to main"] --> B2["build:scoring-image:dev<br/>OIDC, fraud deploy role"]
+  B2 --> ECR[("ECR pfp-dev-fraud-scoring<br/>tag = commit SHA<br/>scan on push")]
+  ECR --> NEXT["scoring Lambda<br/>(Step 17)"]
+
+  classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef later fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
+  class L,T,B1,B2,ECR fraudc
+  class NEXT later
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Rules first, model later | Rules are explainable ("US to RO in 16 minutes"), need no training data, and prove the whole pipeline. Decisions already carry `model_version` and `model_score` (null), so adding XGBoost changes no reader |
+| Code tested before infrastructure | The rules, the contract and the Lambda's event handling are proven on a laptop and in CI, for free, before any AWS cost |
+| One image per commit | Immutable tags and the commit SHA mean any running Lambda can be traced to exact code |
+| Fail before pushing | The smoke test runs the real image; a broken image never reaches ECR |
+
+### How
+**16a: code and tests** (`feature/PFP-019-scoring-code`). ruff and pytest run locally and in CI; the existing `lint:python` and `test:unit` jobs switched on by themselves when the first `.py` files arrived. `requirements-dev.txt` holds only what the tests import, so the CI job stays fast.
+
+**A design issue the tests caught.** The first version flagged only **63%** of injected fraud (target 90%). In a card-testing burst, the first payment was flagged REVIEW, but the card's profile then **learned the fraudster's device**, so the rest of the burst looked normal. Fix: **only approved payments update a profile**; REVIEW and BLOCK are unconfirmed or fraud. Result on 5,000 simulated payments:
+
+| Traffic | Payments | Flagged |
+|---|---|---|
+| Normal | 4,416 | 0 (0%) |
+| Spike | 66 | 66 (100%) |
+| Impossible travel | 84 | 84 (100%) |
+| Card-testing burst | 434 | 434 (100%) |
+
+This shows the rules match the simulator's patterns, not real-world accuracy; that is the job of the ML model after the MVP.
+
+**16b: the image** (`feature/PFP-021-scoring-image`).
+
+| Detail | Choice |
+|---|---|
+| Base | `public.ecr.aws/lambda/python:3.12` (runtime and boto3 included) |
+| Contents | `.dockerignore` is an allow-list: only `src/pfp`, the handler and its requirements can enter the image |
+| Smoke test | The base image's runtime emulator answers Lambda calls inside the container; the job sends `sample-event.json` (3 payments, 1 broken record) and requires 3 decisions and 1 rejection. A unit test runs the same file |
+| Push | `main` only, OIDC, repository URI from SSM; skips if the commit's image exists |
+| Permissions | No change: the fraud deploy role could already push to `pfp-<env>-fraud-*`. Policy simulator: 12 of 12 as expected (own repository allowed; another team's repository, image deletion and repository deletion denied) |
+
+**16c: OS updates** (`fix/PFP-022-image-os-updates`). The first image's scan found **55 vulnerabilities** (0 critical, 24 high, 23 medium, 7 low, 1 unrated), **all in Amazon Linux 2023 packages of the base image** (krb5, glibc, OpenSSL, sqlite, rpm), none in our code. Amazon Linux 2023 locks updates to the image's release, so the Dockerfile now runs `dnf upgrade -y --releasever=latest`. **The next image scanned with 0 findings** (211 MB instead of 196 MB).
+
+**Verified:** both images in ECR, tagged with their merge commits, pushed by `pfp-gitlab-fraud-deploy-role` (CloudTrail `PutImage`), scan on push complete.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Explainable decisions | Every rule records why it fired, for analysts and auditors |
+| Cheap confidence | 27 tests and a smoke test run on every merge request at no AWS cost |
+| Traceable releases | Image tag = commit SHA, tags immutable, pushed only from `main` by the team's own role |
+| Secure by default | Allow-list build context, OS patches at build time, scan on push |
+
+### Other options
+| Option | Why not (here) |
+|---|---|
+| Start with the ML model | Needs labelled training data and model hosting decisions; rules prove the pipeline first |
+| Lambda zip package instead of an image | Smaller, but the ML model (XGBoost) later pushes the size past zip limits; images also scan in ECR |
+| Tag images `latest` or by version number | `latest` hides what's running; the repository's immutable tags force a unique tag, and the SHA is free and exact |
+| Kaniko or BuildKit without Docker-in-Docker | No privileged runner needed; Docker-in-Docker is simpler on GitLab's shared runners |
+| arm64 (Graviton) image | About 20% cheaper Lambda; needs a cross-platform build. A later option |
+| Amazon Inspector enhanced scanning | Also scans Python libraries; paid per image. Planned with the security gate |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| A rule stops firing after the first flagged payment | The profile learned from a suspicious payment | Update profiles from approved payments only |
+| `test:unit` fails in CI but passes locally | The CI job installs only `requirements-dev.txt` | Keep test imports in that file; run the tests in a clean virtual environment |
+| Smoke test gets no answer | The emulator isn't ready yet, or wrong host (with Docker-in-Docker the port is on host `docker`, not `localhost`) | Retry for up to 30 seconds; call `http://docker:9000/...` |
+| Push fails with "tag already exists" | Immutable tags and a rerun for the same commit | Check `describe-images` first and skip |
+| Scan shows many high findings in a fresh image | The base image lags behind OS security fixes | `dnf upgrade -y --releasever=latest` in the Dockerfile |
+| The image isn't visible in the Lambda console | Images live in ECR; a Lambda function is created separately | Look in ECR → Repositories; the function comes in Step 17 |
+| A Dockerfile line typed into PowerShell fails | Dockerfile instructions aren't shell commands | They run inside the image build; only run the commands given as steps |
+
+### Interview answer
+> "I wrote the fraud engine as explainable rules first: velocity, amount spike, impossible travel, new device and high-risk merchant, each adding a weight and a reason. Tests caught a real design flaw: profiles learned from flagged payments, so a card-testing burst stopped being detected after the first hit. Learning only from approved payments took detection from 63 to 100 percent on the simulator with zero false alarms, which I'm careful to say proves the pipeline, not real-world accuracy. The Lambda ships as a container image: built and smoke-tested in every merge request, pushed from main only with OIDC, tagged with the commit SHA in an immutable repository. The first scan found 55 OS vulnerabilities in AWS's base image; adding a security upgrade to the build took that to zero."
+
+---
+
 ## Concepts
 
 ### What the bootstrap is
@@ -2421,3 +2520,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q48. How do you stop an expensive resource from costing money when nobody uses it?**
 > Put it in its own stack and make it on demand: a manual deploy job and a one-click destroy job, so creating and deleting are both recorded. Keep it separate from long-lived resources so deleting it is safe. Add a safety net: an account budget emailing at 50% and 100% actual and 100% forecast, and later a scheduled pipeline that destroys dev every night.
+
+**Q49. Your fraud rules missed most of a card-testing burst. Why, and how did you fix it?**
+> After the first payment of the burst was flagged REVIEW, the card's profile learned the fraudster's new device, so the next payments looked normal. A profile should describe confirmed normal behaviour, so only approved payments update it now; flagged ones only count toward velocity. Detection on the simulator went from 63 to 100 percent with no false alarms.
+
+**Q50. How do you test a Lambda container image before it reaches AWS?**
+> The AWS Lambda base images include a runtime interface emulator, so the container answers Lambda invocations locally. The pipeline builds the image, starts it, posts a sample MSK batch with three payments and one broken record, and requires three decisions and one rejection. A unit test uses the same sample file so the expected numbers can't drift. Only then does `main` push the image to ECR.
+
+**Q51. Your new image has 24 high vulnerabilities but your code has none. What do you do?**
+> Check where they are: all were OS packages in the AWS base image, which lags behind security releases. I added an OS upgrade to the Dockerfile; Amazon Linux 2023 locks updates to the image's release, so it needs `--releasever=latest`. The next scan was clean. I'd also block deploys on critical findings, use enhanced scanning to cover language packages, and rebuild regularly so patches arrive even without code changes.
