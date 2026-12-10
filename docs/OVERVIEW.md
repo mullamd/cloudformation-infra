@@ -10,7 +10,7 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 | Environments | dev, preprod, prod, created and deleted on demand |
 | Running now | `pfp-bootstrap-gitlab-oidc` (with the permissions boundary), `pfp-bootstrap-fraud` (fraud pipeline roles), `pfp-bootstrap-budget` ($20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`; `fraud-streaming` (MSK) only while testing |
 | Monthly cost now | About $1 (the fraud KMS key); MSK about $0.75 per hour only while testing; no NAT gateway, no EC2, no EKS yet |
-| Progress | Foundation done (Steps 1–13); the fraud team deployed `fraud-base` (14) and proved Kafka on demand (15). Next: backend code (16), then `fraud-data` and the first scored payment (17, MVP) ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Progress | Foundation done (Steps 1–13); the fraud team deployed `fraud-base` (14) proved Kafka on demand (15) and shipped the scoring code and image (16). Next: `fraud-data` and the first scored payment (17, MVP) ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
@@ -219,6 +219,6 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 13 | Permissions boundary and reusable per-application pipeline roles (fraud deployed) | Done |
 | 14 | `fraud-base`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role | Done |
 | 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand; $20 account budget alert | Done (proven, then destroyed) |
-| 16 | Backend code: simulator, fraud rules, scoring Lambda image | Next |
-| 17 | `fraud-data`: DynamoDB, S3, Athena; first payment scored end to end (MVP) | Planned |
+| 16 | Backend code: simulator, fraud rules, scoring Lambda image (built by the pipeline, scan clean) | Done |
+| 17 | `fraud-data`: DynamoDB, S3, Athena; first payment scored end to end (MVP) | Next |
 | 18 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Planned (after the MVP) |
