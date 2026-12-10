@@ -8,9 +8,9 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 |---|---|
 | AWS region | `us-east-1` |
 | Environments | dev, preprod, prod, created and deleted on demand |
-| Running now | `pfp-bootstrap-gitlab-oidc` (with the permissions boundary), `pfp-bootstrap-fraud` (fraud pipeline roles), `pfp-dev-network` |
-| Monthly cost now | $0 (no NAT gateway, no EC2, no EKS yet) |
-| Progress | Foundation done: bootstrap, pipeline, network, shared CI templates, permissions boundary and the fraud team's pipeline roles (Steps 1–13). Next: the fraud team's own infrastructure ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Running now | `pfp-bootstrap-gitlab-oidc` (with the permissions boundary), `pfp-bootstrap-fraud` (fraud pipeline roles), `pfp-bootstrap-budget` ($20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`; `fraud-streaming` (MSK) only while testing |
+| Monthly cost now | About $1 (the fraud KMS key); MSK about $0.75 per hour only while testing; no NAT gateway, no EC2, no EKS yet |
+| Progress | Foundation done (Steps 1–13); the fraud team deployed `fraud-base` (14) and proved Kafka on demand (15). Next: backend code (16), then `fraud-data` and the first scored payment (17, MVP) ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
@@ -218,7 +218,7 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 12c | Common tags set by the pipeline, templates keep only Name tags | Later (after the MVP) |
 | 13 | Permissions boundary and reusable per-application pipeline roles (fraud deployed) | Done |
 | 14 | `fraud-base`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role | Done |
-| 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand | Next |
-| 16 | Backend code: simulator, fraud rules, scoring Lambda image | Planned |
+| 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand; $20 account budget alert | Done (proven, then destroyed) |
+| 16 | Backend code: simulator, fraud rules, scoring Lambda image | Next |
 | 17 | `fraud-data`: DynamoDB, S3, Athena; first payment scored end to end (MVP) | Planned |
 | 18 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Planned (after the MVP) |

@@ -29,8 +29,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 12c | Common tags set by the pipeline; templates keep only Name tags | Later (after the MVP) |
 | 13 | Permissions boundary (13a), reusable per-application pipeline roles deployed for fraud (13b), fraud CI/CD variables (13c) | ✅ Done |
 | 14 | `fraud-base` in `payment-fraud-platform/infra/`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role; shared templates `ci-v2` (`CAPABILITIES`) | ✅ Done |
-| 15 | `fraud-streaming`: MSK Serverless (Kafka), deployed only when needed | ⏳ Next |
-| 16 | Backend code: transaction simulator, fraud rules, scoring Lambda image in ECR | Planned |
+| 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand (▶ / ■); MSK VPC endpoint permission; $20 account budget alert | ✅ Done (proven, then destroyed) |
+| 16 | Backend code: transaction simulator, fraud rules, scoring Lambda image in ECR | ⏳ Next |
 | 17 | `fraud-data`: DynamoDB, S3, Athena; scoring Lambda reads Kafka; first payment scored end to end (**MVP**) | Planned |
 | 18 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned (after the MVP) |
 
@@ -1824,6 +1824,114 @@ preprod and prod jobs wait for manual approval and are not run until needed.
 
 ---
 
+## Step 15: fraud-streaming, Kafka on demand
+
+### What
+The fraud team's Kafka, **Amazon MSK Serverless**, in its own stack `pfp-<env>-fraud-streaming`. It is **on demand**: merging creates nothing; one click (▶) creates it, one click (■) deletes it.
+
+| Resource | Name (dev) | Detail |
+|---|---|---|
+| MSK Serverless cluster | `pfp-dev-fraud-stream` | In both private subnets, behind `pfp-dev-fraud-msk-sg` (port 9098 only from the scoring security group); **IAM sign-in only**; TLS always on; encrypted at rest with an AWS-owned key (MSK Serverless offers no customer key) |
+| VPC endpoint (created by MSK, not by our template) | tagged `AWSMSKManaged=true` | MSK's private connection into our subnets; created and deleted with the cluster |
+| 2 SSM parameters | `/pfp/dev/fraud-streaming/msk/cluster-arn`, `.../cluster-name` | CloudFormation returns no broker addresses; consumers call `aws kafka get-bootstrap-brokers` with the ARN |
+
+```mermaid
+flowchart LR
+  P["payment-fraud-platform<br/>▶ deploy / ■ destroy (manual)"] --> FE["fraud execution role"]
+  FE -->|creates| C["MSK Serverless<br/>pfp-dev-fraud-stream"]
+  C -->|"creates with the caller's permissions"| EP["VPC endpoint<br/>AWSMSKManaged=true"]
+  EP --> SUB["private subnets<br/>+ msk security group"]
+  FB["SSM fraud-base/sg/msk<br/>SSM network/private-subnet-ids"] --> C
+  C --> SSM["SSM fraud-streaming/msk/*"] --> NEXT["scoring Lambda (Step 17)"]
+  BUD["budget $20/month<br/>email alerts"] -.->|"catches a forgotten cluster"| C
+
+  classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef shared fill:#d5ecea,stroke:#0d7a73,color:#16232a
+  classDef later fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
+  class P,FE,C,EP,SSM fraudc
+  class SUB,FB,BUD shared
+  class NEXT later
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Kafka is the heart of the design | Payments arrive as a stream; the scoring Lambda reads them from Kafka in Step 17 |
+| Serverless, not provisioned | No brokers to size or patch; IAM sign-in instead of passwords or certificates |
+| On demand | About $0.75 per hour, about **$550 per month** if left running. Nothing uses it until Step 17, so it exists only while testing |
+| Own stack | The expensive, short-lived part is separate from `fraud-base`, so deleting it never touches the key, ECR or roles |
+
+### How
+**Files** (`payment-fraud-platform`): `infra/products/fraud-streaming/template.yaml` and `metadata.yaml`, `infra/environments/{dev,preprod,prod}/fraud-streaming.json` (SSM paths for the subnets and the MSK security group), and six jobs in `.gitlab-ci.yml`. The dev deploy uses its own rule so it never runs by itself:
+
+```yaml
+.on-demand: &on-demand
+  - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+    when: manual
+    allow_failure: true
+deploy:fraud-streaming:dev: {extends: .deploy-dev, variables: {PRODUCT: fraud-streaming}, rules: *on-demand}
+destroy:fraud-streaming:dev: {extends: .destroy-dev, variables: {PRODUCT: fraud-streaming, REQUIRE_CONFIRMATION: "false"}}
+```
+
+`allow_failure: true` keeps the pipeline green while the job waits; dev destroy needs no typed confirmation because the stack holds no data.
+
+**Checks before merging:** yamllint, cfn-lint (two false positives, E2900 and W1030, caused by SSM parameter paths, suppressed with comments), the resolved jobs, and the policy simulator. The simulator showed every call allowed **except `ec2:CreateVpcEndpoint`**. AWS documentation doesn't say whether MSK Serverless needs it from the caller, so we let the first dev deploy answer it: if denied, the stack rolls back and costs nothing.
+
+**What happened:**
+
+| Time (UTC) | Event | Result |
+|---|---|---|
+| 14:15 | ▶ deploy, plan 3 × Add | Cluster started, then `NotStabilized`; stack `ROLLBACK_COMPLETE`. The job log only showed the rollback |
+| — | Stack events, then CloudTrail | `ec2:CreateVpcEndpoint` **denied** for `pfp-cfn-fraud-execution-role`, `invokedBy` CloudFormation; the request carried the tag `AWSMSKManaged=true` |
+| 14:20 | Bootstrap update (admin, reviewed change set: 1 × Modify, no replacement) | Narrow permission added (below); Access Analyzer 0 findings, simulator 8 of 8 as expected |
+| — | ■ destroy, then ↻ deploy | Failed stack removed; new deploy started |
+| 14:41 | CREATE_COMPLETE | Cluster ACTIVE, IAM on 9098, MSK endpoint in both subnets with the MSK security group, 2 SSM parameters |
+| 15:00 | ■ destroy | Cluster, endpoint and SSM parameters gone. **Cost of the test: about $0.25** |
+
+**The permission** (`bootstrap/app-pipeline-roles.yaml`, policy `pfp-<app>-exec-msk`):
+
+| May | Condition | So it can't |
+|---|---|---|
+| `ec2:CreateVpcEndpoint` on the endpoint | `aws:RequestTag/AWSMSKManaged = true` | Create any other endpoint |
+| `ec2:CreateVpcEndpoint` with security groups | Security group tagged `App=<app>` | Attach to another team's security groups |
+| `ec2:CreateTags` on endpoints | `ec2:CreateAction = CreateVpcEndpoint` | Retag existing endpoints |
+| `ec2:DeleteVpcEndpoints` | `aws:ResourceTag/AWSMSKManaged = true` | Delete the network's S3 and DynamoDB endpoints |
+
+**Budget guardrail** (same day): `bootstrap/account-budget.yaml`, stack `pfp-bootstrap-budget`, a **$20 per month** account budget emailing at 50% and 100% actual and 100% forecast. The alert email is a `NoEcho` parameter, never in the repository. A forgotten cluster passes $10 in about 13 hours.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Pay only while testing | Two clicks per session; a test costs cents |
+| A record of every create and delete | Each is a pipeline job with a log and a CloudTrail entry |
+| Least privilege found by evidence | The missing permission came from CloudTrail, not guessing, and was scoped by the tag MSK itself sets |
+| Safety net | The budget alert catches what a person forgets |
+
+### Other options
+| Option | Why not (here) |
+|---|---|
+| MSK provisioned | Customer KMS key and more settings, but at least about $150 per month for two small brokers, always on |
+| Amazon Kinesis Data Streams | Cheaper on demand, but the design and the interview story are Kafka; Kinesis is the usual alternative to mention |
+| Self-run Kafka on EC2 or EKS | Full control; patching, storage and ZooKeeper/KRaft are ours to run |
+| Give the execution role `ec2:CreateVpcEndpoint` on `*` | Simple, but it could create endpoints anywhere and delete the network's endpoints |
+| Nightly scheduled destroy | Good later (a scheduled pipeline); for now the budget alert and the habit of ■ after each session |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `NotStabilized`, `ROLLBACK_COMPLETE`, no reason in the job log | The real error is in a call MSK made with the caller's permissions | `describe-stack-events` for the failed resource, then CloudTrail `errorCode` around that time. (The shared job will print stack events on failure: planned `ci-v3`) |
+| `ec2:CreateVpcEndpoint` denied | MSK Serverless creates its endpoint with the execution role's permissions | Allow it only with `aws:RequestTag/AWSMSKManaged=true` (above) |
+| A stack in `ROLLBACK_COMPLETE` can't be deployed again | A failed first create can only be deleted | ■ destroy first, then deploy |
+| The destroy job has no ▶ button | Destroy jobs are the environment's **stop** action, shown as ■ | Click ■; it runs the job |
+| No broker address in the stack outputs | CloudFormation doesn't return it for MSK | Store the ARN in SSM; read brokers with `aws kafka get-bootstrap-brokers` |
+| No customer KMS key option | MSK Serverless always uses an AWS-owned key | Accept it, or use MSK provisioned |
+| A forgotten cluster | It costs about $18 per day | ■ destroy at the end of every session; the budget emails at $10 |
+
+### Interview answer
+> "Kafka was MSK Serverless with IAM authentication, in its own stack that the pipeline creates and deletes on demand, because it costs about $550 a month if left on and nothing used it yet. The first deploy rolled back with only 'did not stabilize'. Stack events and CloudTrail showed the real cause: MSK Serverless creates a VPC endpoint in our subnets using the caller's permissions, and our execution role couldn't. Instead of allowing endpoints everywhere, I allowed only endpoints carrying the tag MSK sets, `AWSMSKManaged=true`, attached to the fraud team's security groups, and deletes only of MSK-managed endpoints, so the network's endpoints stay out of reach. I validated it with Access Analyzer and the policy simulator, applied it as a reviewed bootstrap change set, and the next deploy worked. A $20 account budget with email alerts is the safety net for a forgotten cluster."
+
+---
+
 ## Concepts
 
 ### What the bootstrap is
@@ -1876,7 +1984,8 @@ flowchart TB
 | 11 | Security group permissions added, NAT permissions removed, termination protection allowed |
 | 13a | Permissions boundary added |
 | 13b | `pfp-bootstrap-fraud` created from the reusable template |
-| 15 | `pfp-bootstrap-portal` (planned), same template |
+| 15 | MSK VPC endpoint permission (tag-scoped) added to `pfp-bootstrap-fraud`; `pfp-bootstrap-budget` created (account cost budget) |
+| 18 | `pfp-bootstrap-portal` (planned), same template |
 
 In larger organisations the same job is done by a landing zone (AWS Control Tower, Account Factory) that gives every new account its baseline roles, or by a separate, tightly trusted bootstrap pipeline owned by the platform team.
 
@@ -2303,3 +2412,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q45. How do you prove which identity deployed a stack?**
 > CloudTrail: the `CreateChangeSet` event's `userIdentity` shows the assumed role and the session name, which our pipeline sets to the project and pipeline ID. For `fraud-base` it showed the fraud team's own deploy role, which proves each team deploys with its own scoped role.
+
+**Q46. MSK Serverless rolled back with only "did not stabilize". How did you find the cause?**
+> The job log and even the stack event only said the resource didn't stabilize, because the failing call wasn't made by CloudFormation directly. I searched CloudTrail around that time for `errorCode` on calls by our execution role and found `ec2:CreateVpcEndpoint` denied: MSK Serverless creates its endpoint with the caller's permissions. The request in CloudTrail also showed the tag MSK puts on it, which I then used to scope the fix.
+
+**Q47. How do you let a service create a VPC endpoint without letting it touch other endpoints?**
+> With tag conditions. Create is allowed only when the request carries `AWSMSKManaged=true`, tagging only during creation (`ec2:CreateAction`), security groups only if tagged with the team's `App`, and delete only on resources tagged `AWSMSKManaged=true`. The network's gateway endpoints don't carry that tag, so the role can neither create nor delete anything else. Access Analyzer and the policy simulator, including the cases that must be denied, proved it before it was applied.
+
+**Q48. How do you stop an expensive resource from costing money when nobody uses it?**
+> Put it in its own stack and make it on demand: a manual deploy job and a one-click destroy job, so creating and deleting are both recorded. Keep it separate from long-lived resources so deleting it is safe. Add a safety net: an account budget emailing at 50% and 100% actual and 100% forecast, and later a scheduled pipeline that destroys dev every night.
