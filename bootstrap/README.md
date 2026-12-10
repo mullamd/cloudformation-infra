@@ -10,7 +10,7 @@ The stacks that give each GitLab pipeline its way into AWS. They are **never dep
 | Application | Stack | Parameters |
 |---|---|---|
 | Fraud backend | `pfp-bootstrap-fraud` | `AppName=fraud`, `GitLabProjectPath=cloud-engineering-lab1/payment-fraud-platform`, `EnableMsk=true`, `EnableLambdaData=true` |
-| Portal | `pfp-bootstrap-portal` (Step 15) | `AppName=portal`, `GitLabProjectPath=cloud-engineering-lab1/risk-analytics-portal`, EKS permissions added then |
+| Portal | `pfp-bootstrap-portal` (Step 18) | `AppName=portal`, `GitLabProjectPath=cloud-engineering-lab1/risk-analytics-portal`, EKS permissions added then |
 
 ## First deployment of an application's roles
 

@@ -25,11 +25,14 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 10 | Remove the NAT gateway option from the network product (use VPC endpoints) | ✅ Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); 11b: prod locked after deploy | ✅ Done |
 | 12 | Interface VPC endpoints (instead of NAT), off by default; tested live; gateway endpoints restored after a console delete | ✅ Done |
-| 12b | Shared CI templates in `ci/` (`ci-v1`) included by every repository; 6 short lines per product | ✅ Done |
+| 12b | Shared CI templates in `ci/` (`ci-v1`, now `ci-v2`) included by every repository; 6 short lines per product | ✅ Done |
 | 12c | Common tags set by the pipeline; templates keep only Name tags | Later (after the MVP) |
 | 13 | Permissions boundary (13a), reusable per-application pipeline roles deployed for fraud (13b), fraud CI/CD variables (13c) | ✅ Done |
-| 14 | `payment-fraud-platform/infra/`: KMS key, MSK, data stores, Lambdas, roles; first working payment (MVP) | ⏳ Next |
-| 15 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned |
+| 14 | `fraud-base` in `payment-fraud-platform/infra/`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role; shared templates `ci-v2` (`CAPABILITIES`) | ✅ Done |
+| 15 | `fraud-streaming`: MSK Serverless (Kafka), deployed only when needed | ⏳ Next |
+| 16 | Backend code: transaction simulator, fraud rules, scoring Lambda image in ECR | Planned |
+| 17 | `fraud-data`: DynamoDB, S3, Athena; scoring Lambda reads Kafka; first payment scored end to end (**MVP**) | Planned |
+| 18 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned (after the MVP) |
 
 The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
 
@@ -1628,7 +1631,7 @@ flowchart TB
 | Model B cannot start without it | The fraud repository had no way into AWS |
 | Self-service with guardrails | Each team changes only its own stacks; every role it creates is capped |
 | No privilege escalation | A pipeline can never change its own permissions, and an application can never create a role more powerful than the boundary |
-| Reusable | The portal (Step 15) and any future application reuse the same template |
+| Reusable | The portal (Step 18) and any future application reuse the same template |
 
 ### How
 
@@ -1706,6 +1709,118 @@ Each plan was reviewed, executed, and both bootstrap stacks got **termination pr
 
 ### Interview answer
 > "App teams deploy their own infrastructure, so each one gets its own pipeline roles from a reusable bootstrap template: a deploy role trusted only for that repository's main branch, and a CloudFormation execution role that can build only resources named for that app, manage only keys and security groups tagged for it, and create IAM roles only if they carry our permissions boundary. The boundary caps every workload role: project resources only, and never IAM, CloudTrail or key deletion. I scoped names per environment so an app can't edit its own pipeline roles, validated every policy with IAM Access Analyzer, and proved the behaviour with the policy simulator, including a role that asks for everything and still gets only project resources."
+
+---
+
+## Step 14: fraud-base, the fraud team's first stack
+
+### What
+The first stack an **application team** deploys with its **own** pipeline and roles. It lives in `payment-fraud-platform/infra/` and holds what every later fraud stack builds on:
+
+| Resource | Name (dev) | Why |
+|---|---|---|
+| KMS key + alias | `alias/pfp-dev-fraud` | Encrypts fraud data (MSK, DynamoDB, S3) with a key the fraud team owns; rotation on; tagged `App=fraud` |
+| ECR repository | `pfp-dev-fraud-scoring` | Holds the scoring Lambda's container image; tags can't be overwritten, scan on push, keeps the 20 newest images, only fraud Lambdas may pull |
+| Security group | `pfp-dev-fraud-scoring-sg` | The scoring Lambda's identity inside the VPC |
+| Security group | `pfp-dev-fraud-msk-sg` | MSK accepts Kafka (port 9098, IAM auth) **only from the scoring security group** |
+| IAM role | `pfp-dev-fraud-scoring-role` | The scoring Lambda's permissions, limited to `pfp-dev-fraud-*` resources and capped by the **permissions boundary** |
+| 5 SSM parameters | `/pfp/dev/fraud-base/...` | `kms/key-arn`, `ecr/fraud-scoring`, `sg/scoring`, `sg/msk`, `iam/scoring-role-arn` for the next stacks |
+
+```mermaid
+flowchart LR
+  FP["payment-fraud-platform<br/>pipeline, main"] -->|OIDC| FD["fraud deploy role"] --> FE["fraud execution role"] --> FB
+  subgraph FB["pfp-dev-fraud-base"]
+    K["KMS key<br/>App=fraud"]
+    R["ECR repository<br/>fraud-scoring"]
+    SS["scoring SG"] -->|"9098 only"| MS["MSK SG"]
+    ROLE["scoring role<br/>+ boundary"]
+  end
+  FB --> SSM["SSM /pfp/dev/fraud-base/*"] --> NEXT["fraud-streaming, fraud-data<br/>(next steps)"]
+  NET["SSM /pfp/dev/network/vpc-id"] --> FB
+
+  classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
+  classDef shared fill:#d5ecea,stroke:#0d7a73,color:#16232a
+  classDef later fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
+  class FP,FD,FE,K,R,SS,MS,ROLE,SSM fraudc
+  class NET shared
+  class NEXT later
+```
+
+### Why
+| Reason | Detail |
+|---|---|
+| Proves Model B end to end | An app team deploys its own infrastructure, with its own role, inside the platform's guardrails |
+| Foundation first | MSK, DynamoDB and the Lambda all need the key, the security groups and the role; building them once avoids circular dependencies |
+| Nothing hard-coded | The VPC ID and boundary ARN are read from SSM; outputs are published to SSM for the next stacks |
+| Cheap | About $1 per month (the KMS key); everything else is free |
+
+### How
+**Files** (`payment-fraud-platform`):
+
+| File | Content |
+|---|---|
+| `infra/products/fraud-base/template.yaml` | The resources above; parameters `VpcId` and `PermissionsBoundaryArn` are of type `AWS::SSM::Parameter::Value<String>` |
+| `infra/products/fraud-base/metadata.yaml` | Catalog entry: dependencies, SSM outputs, cost |
+| `infra/environments/{dev,preprod,prod}/fraud-base.json` | Environment, owner, SSM path of that environment's VPC |
+| `.gitlab-ci.yml` | Includes the shared templates (`ci-v2`), `INFRA_ROOT: infra`, six one-line jobs; `validate:cloudformation` lints templates only, with each environment's parameter file |
+
+```yaml
+deploy:fraud-base:dev: {extends: .deploy-dev, variables: {PRODUCT: fraud-base, CAPABILITIES: CAPABILITY_NAMED_IAM}}
+```
+
+**Checks before merging:** yamllint, cfn-lint with each parameter file (one false positive, W1030, suppressed per resource with a comment), the resolved pipeline jobs, and the **policy simulator on the real fraud roles: all 25 calls this stack makes were allowed**.
+
+**First deploy:** three failures before success, each stopped before anything was created (see Common problems):
+
+| Run | Error | Cause | Fix |
+|---|---|---|---|
+| 1 | `AssumeRoleWithWebIdentity: Request ARN is invalid` | `AWS_ROLE_ARN` had extra characters (spaces copied from the terminal) | Copy the value with PowerShell `.Trim() \| Set-Clipboard` and paste it into a cleared box |
+| 2 | `CreateChangeSet: Cross-account pass role is not allowed` | `CFN_EXECUTION_ROLE_ARN` had a wrong account number | Same: copy the exact value from the `pfp-bootstrap-fraud` outputs |
+| 3 | `InsufficientCapabilitiesException: Requires capabilities [CAPABILITY_NAMED_IAM]` | The template creates a role with a fixed name; the shared template never sent the flag | Shared templates got an optional `CAPABILITIES` variable, released as **`ci-v2`**; the fraud jobs set `CAPABILITY_NAMED_IAM` |
+
+**Verified in AWS after the deploy:**
+
+| Check | Result |
+|---|---|
+| Stack `pfp-dev-fraud-base` | CREATE_COMPLETE, 11 resources |
+| Who deployed it (CloudTrail `CreateChangeSet`) | `pfp-gitlab-fraud-deploy-role`, the fraud team's own role |
+| Security groups | Both tagged `App=fraud` at creation, so the tag-based permission works |
+| MSK security group | Ingress 9098 only from the scoring security group |
+| Scoring role | Permissions boundary `pfp-workload-boundary` attached |
+| KMS key | Enabled, customer-managed, rotation on |
+| ECR repository | Immutable tags, scan on push |
+| SSM | All 5 parameters under `/pfp/dev/fraud-base/` |
+
+preprod and prod jobs wait for manual approval and are not run until needed.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Real ownership | The fraud team built its foundation without touching the platform repository's stacks |
+| Least privilege in practice | The deploy role could only touch `pfp-*-fraud-*`; the new workload role carries the boundary |
+| Network isolation by identity | MSK trusts a security group, not an IP range, so only the scoring Lambda can reach Kafka |
+| Ready for the next stacks | Everything they need is in SSM |
+
+### Other options
+| Option | Why not |
+|---|---|
+| Use an AWS-managed key (`aws/kafka`, `aws/dynamodb`) | Free, but the fraud team can't control its policy or audit its use separately |
+| Let CloudFormation name the role (`CAPABILITY_IAM` only) | Random names are harder to scope in policies and to read in CloudTrail |
+| Put the key, repository and security groups into each later stack | Circular dependencies between MSK and the Lambda; duplicated keys |
+| Keep the security groups in the platform's network stack | Only the fraud team uses them, so by the ownership rule they belong to the fraud team |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `Request ARN is invalid` on sign-in | The `AWS_ROLE_ARN` value has spaces, quotes or extra text | Copy with `.Trim() \| Set-Clipboard`; clear the box before pasting; check with **Reveal values** |
+| `Cross-account pass role is not allowed` | The account number in `CFN_EXECUTION_ROLE_ARN` doesn't match the account the job signed in to | Compare it with the "Logged in to AWS as" line; paste the exact value from the stack outputs |
+| `InsufficientCapabilitiesException` | The template creates IAM resources and the job didn't acknowledge it | Set `CAPABILITIES` on the deploy jobs (`ci-v2` or later). The policy simulator can't catch this: it's a flag, not a permission |
+| A fix doesn't take effect after **Retry** | Retry reruns the **old** commit and pipeline configuration | Merge the fix and use the **new** pipeline on `main`. Retry is fine only when just a CI/CD variable changed |
+| The MR pipeline fails with "reference not found" | The repository pins a tag (`ci-v2`) that hasn't been pushed yet | Merge the template change, push the tag, then push the application's change |
+| Copying a second command replaces the clipboard | The terminal's copy uses the same clipboard | Run one command that copies and prints the value, then paste straight away |
+
+### Interview answer
+> "Our first application stack was the fraud team's foundation: a customer-managed KMS key, an ECR repository with immutable tags and scan on push, two security groups where MSK only accepts Kafka traffic from the scoring Lambda's security group, and the scoring role capped by our permissions boundary. It was deployed by the fraud repository's own OIDC role, which can only touch fraud stacks, and CloudTrail confirms that. The first run failed three times without creating anything: two bad CI variable values, and a missing CAPABILITY_NAMED_IAM acknowledgement. I fixed the last one in the shared pipeline templates as a new version, ci-v2, so other teams can opt in without anything changing for them."
 
 ---
 
@@ -2179,3 +2294,12 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q42. What are the alternatives to OIDC for CI/CD access to AWS?**
 > Long-lived IAM access keys in CI variables, which we avoid; self-hosted runners with an EC2 instance role or EKS Pod Identity, useful when jobs must run inside the network; IAM Roles Anywhere with certificates for on-premises machines; Vault issuing short-lived credentials; or AWS CodePipeline. OIDC gives the narrowest trust, one repository and one branch per role, with nothing stored and nothing to rotate.
+
+**Q43. Your pipeline failed with `InsufficientCapabilitiesException`. What is it and how did you fix it for every team?**
+> CloudFormation refuses a template that creates IAM resources until the deployer acknowledges it with `CAPABILITY_IAM`, or `CAPABILITY_NAMED_IAM` for fixed names. Our shared templates never sent it because the network creates no IAM. I added an optional `CAPABILITIES` variable and released it as a new tag, `ci-v2`; jobs that don't set it behave exactly as before, and teams upgrade when they're ready. The flag only acknowledges; the execution role and the permissions boundary still decide what can be created.
+
+**Q44. A pipeline can't sign in to AWS with "Request ARN is invalid". How do you debug it?**
+> It means the role ARN itself is malformed, before any permission check: usually hidden spaces, quotes or extra text in the CI variable. Reveal the value, compare it with the stack output, and paste a trimmed copy into a cleared box. If the next error is "Cross-account pass role", the account number in the execution role ARN doesn't match the account the job signed in to.
+
+**Q45. How do you prove which identity deployed a stack?**
+> CloudTrail: the `CreateChangeSet` event's `userIdentity` shows the assumed role and the session name, which our pipeline sets to the project and pipeline ID. For `fraud-base` it showed the fraud team's own deploy role, which proves each team deploys with its own scoped role.

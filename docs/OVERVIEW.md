@@ -129,9 +129,9 @@ flowchart TB
   end
   OIDC --> IJ["cloudformation-infra pipeline<br/>main only"]
   OIDC --> FJ["payment-fraud-platform pipeline<br/>main only"]
-  OIDC -.-> PJ["risk-analytics-portal pipeline<br/>Step 15"]
+  OIDC -.-> PJ["risk-analytics-portal pipeline<br/>Step 18"]
   IJ --> ID["infra deploy role<br/>shared stacks, no IAM"] --> IE["infra execution role"] --> IR["network"]
-  FJ --> FD["fraud deploy role<br/>pfp-*-fraud-* stacks, no IAM"] --> FE["fraud execution role"] --> FR["fraud resources<br/>+ roles with boundary"]
+  FJ --> FD["fraud deploy role<br/>pfp-*-fraud-* stacks, no IAM"] --> FE["fraud execution role"] --> FR["fraud resources<br/>+ roles with boundary<br/>fraud-base deployed"]
   PJ -.-> PD["portal deploy role"] -.-> PE["portal execution role"] -.-> PR["portal resources<br/>+ roles with boundary"]
   BND -. "caps" .-> FR
   BND -. "caps" .-> PR
@@ -214,8 +214,11 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 10 | Remove the NAT gateway; private subnets use VPC endpoints | Done |
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); prod locked after deploy | Done |
 | 12 | Interface VPC endpoints (13), off by default; tested live | Done |
-| 12b | Shared CI templates in `ci/` (`ci-v1`), 6 short lines per product | Done |
+| 12b | Shared CI templates in `ci/` (`ci-v1`, now `ci-v2`), 6 short lines per product | Done |
 | 12c | Common tags set by the pipeline, templates keep only Name tags | Later (after the MVP) |
 | 13 | Permissions boundary and reusable per-application pipeline roles (fraud deployed) | Done |
-| 14 | `payment-fraud-platform/infra/`: KMS, MSK, data, Lambdas, roles; first working payment (MVP) | Planned |
-| 15 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Planned |
+| 14 | `fraud-base`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role | Done |
+| 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand | Next |
+| 16 | Backend code: simulator, fraud rules, scoring Lambda image | Planned |
+| 17 | `fraud-data`: DynamoDB, S3, Athena; first payment scored end to end (MVP) | Planned |
+| 18 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Planned (after the MVP) |
