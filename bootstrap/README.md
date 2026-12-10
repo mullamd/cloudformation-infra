@@ -6,6 +6,7 @@ The stacks that give each GitLab pipeline its way into AWS. They are **never dep
 |---|---|---|
 | `gitlab-oidc.yaml` | `pfp-bootstrap-gitlab-oidc` (once per account) | GitLab OIDC provider; deploy and execution roles for `cloudformation-infra`; the permissions boundary `pfp-workload-boundary` |
 | `app-pipeline-roles.yaml` | `pfp-bootstrap-<app>` (once per application) | A deploy role for the application's pipeline and a CloudFormation execution role that may only build `pfp-<env>-<app>-*` resources and may only create IAM roles carrying the permissions boundary |
+| `account-budget.yaml` | `pfp-bootstrap-budget` (once per account) | Monthly cost budget `pfp-account-monthly-cost` ($20): emails at 50% and 100% actual spend and 100% forecast. Catches a forgotten on-demand stack (MSK Serverless is about $0.75 per hour) within about a day |
 
 | Application | Stack | Parameters |
 |---|---|---|
@@ -30,6 +31,16 @@ aws cloudformation update-termination-protection --enable-termination-protection
 ```
 
 Then set the application repository's protected CI/CD variables from the stack outputs (also in SSM under `/pfp/shared/bootstrap/<app>/`): `AWS_ROLE_ARN` = `DeployRoleArn`, `CFN_EXECUTION_ROLE_ARN` = `ExecutionRoleArn`, `AWS_DEFAULT_REGION` = `us-east-1`.
+
+## The cost budget
+
+The alert email is a `NoEcho` parameter given when the stack is applied, so it is never stored in this repository or shown in the stack's parameters. The application pipelines have no Budgets permissions, so an administrator applies it like the other bootstrap stacks:
+
+```powershell
+aws cloudformation create-change-set --stack-name pfp-bootstrap-budget --change-set-name create --change-set-type CREATE --template-body file://bootstrap/account-budget.yaml --parameters ParameterKey=AlertEmail,ParameterValue=<your email> ParameterKey=MonthlyLimitUsd,ParameterValue=20 --region us-east-1
+```
+
+Then review, execute and turn on termination protection as above. To change the limit later: `--change-set-type UPDATE` with `ParameterKey=AlertEmail,UsePreviousValue=true`. AWS Budgets is free for the first two budgets in an account.
 
 ## Updating
 
