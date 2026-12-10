@@ -1,0 +1,49 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Account cost guardrail: a monthly AWS Budgets cost budget that emails when
+  actual spend passes 50% and 100% of the limit, and when AWS forecasts the
+  month will pass 100%. Catches a forgotten on-demand stack (for example MSK
+  Serverless, about $0.75 per hour) within about a day. Applied by an
+  administrator (stack pfp-bootstrap-budget); the alert email is a parameter
+  given at apply time and is never stored in this repository.
+
+Parameters:
+  ProjectName:
+    Type: String
+    Default: pfp
+    AllowedPattern: "^[a-z][a-z0-9-]{1,20}$"
+    Description: Project prefix for the budget name.
+  MonthlyLimitUsd:
+    Type: Number
+    Default: 20
+    MinValue: 1
+    Description: Monthly cost limit in US dollars for the whole account.
+  AlertEmail:
+    Type: String
+    NoEcho: true
+    AllowedPattern: "^[^@\\s]+@[^@\\s]+\\.[^@\\s]+$"
+    Description: Email address that receives the alerts (not stored in the repository).
+
+Resources:
+  MonthlyCostBudget:
+    Type: AWS::Budgets::Budget
+    Properties:
+      Budget:
+        BudgetName: !Sub "${ProjectName}-account-monthly-cost"
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref MonthlyLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 50, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: ACTUAL, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+        - Notification: {NotificationType: FORECASTED, ComparisonOperator: GREATER_THAN, Threshold: 100, ThresholdType: PERCENTAGE}
+          Subscribers: [{SubscriptionType: EMAIL, Address: !Ref AlertEmail}]
+
+Outputs:
+  BudgetName:
+    Description: Name of the monthly cost budget
+    Value: !Ref MonthlyCostBudget
