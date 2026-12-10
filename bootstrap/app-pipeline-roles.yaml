@@ -469,6 +469,45 @@ Resources:
             Condition:
               StringEquals:
                 "iam:AWSServiceName": "kafka.amazonaws.com"
+          # MSK Serverless creates an interface VPC endpoint in our subnets with the
+          # caller's permissions (found in CloudTrail on the first deploy). Allow only
+          # endpoints MSK marks with AWSMSKManaged=true, attached to this app's
+          # security groups. Other endpoints (the network's S3 and DynamoDB gateway
+          # endpoints) can be neither created nor deleted by this role.
+          - Sid: MskServerlessEndpointOnlyWithMskTag
+            Effect: Allow
+            Action: ec2:CreateVpcEndpoint
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*"
+            Condition:
+              StringEquals:
+                "aws:RequestTag/AWSMSKManaged": "true"
+          - Sid: MskServerlessEndpointInOurNetwork
+            Effect: Allow
+            Action: ec2:CreateVpcEndpoint
+            Resource:
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc/*"
+              - !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:subnet/*"
+          - Sid: MskServerlessEndpointOwnSecurityGroups
+            Effect: Allow
+            Action: ec2:CreateVpcEndpoint
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:security-group/*"
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/App": !Ref AppName
+          - Sid: MskServerlessEndpointTagsAtCreate
+            Effect: Allow
+            Action: ec2:CreateTags
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*"
+            Condition:
+              StringEquals:
+                "ec2:CreateAction": CreateVpcEndpoint
+          - Sid: MskServerlessEndpointDeleteOnlyMsk
+            Effect: Allow
+            Action: ec2:DeleteVpcEndpoints
+            Resource: !Sub "arn:${AWS::Partition}:ec2:${AWS::Region}:${AWS::AccountId}:vpc-endpoint/*"
+            Condition:
+              StringEquals:
+                "aws:ResourceTag/AWSMSKManaged": "true"
 
   LambdaDataPolicy:
     Type: AWS::IAM::ManagedPolicy
