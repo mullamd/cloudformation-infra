@@ -237,14 +237,20 @@ Resources:
               - kafka-cluster:CreateTopic
               - kafka-cluster:ReadData
               - kafka-cluster:WriteData
+              - kafka-cluster:WriteDataIdempotently  # producers' safe retries (no duplicates)
               - kafka-cluster:DescribeGroup
               - kafka-cluster:AlterGroup
               - kafka:DescribeClusterV2
-              - kafka:GetBootstrapBrokers
             Resource:
               - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-*/*"
               - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:topic/${ProjectName}-*/*"
               - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:group/${ProjectName}-*/*"
+          # GetBootstrapBrokers has no resource type in IAM: it can only be granted on "*".
+          # Read-only; broker addresses give no access (Kafka sign-in is IAM, scoped above).
+          - Sid: KafkaBrokerAddresses
+            Effect: Allow
+            Action: kafka:GetBootstrapBrokers
+            Resource: "*"
           - Sid: DynamoDbOnProjectTables
             Effect: Allow
             Action:
