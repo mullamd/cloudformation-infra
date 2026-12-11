@@ -170,6 +170,27 @@ Resources:
                     - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-dev-${AppName}-*"
                     - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-preprod-${AppName}-*"
                     - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-prod-${AppName}-*"
+                # Demo buttons show whether the Kafka trigger is healthy. Read-only;
+                # ListEventSourceMappings has no resource type, so both are on "*".
+                - Sid: ReadTriggers
+                  Effect: Allow
+                  Action:
+                    - lambda:GetEventSourceMapping
+                    - lambda:ListEventSourceMappings
+                  Resource: "*"
+                # ...and count the decisions in the application's own function logs.
+                - Sid: ReadOwnFunctionLogs
+                  Effect: Allow
+                  Action:
+                    - logs:FilterLogEvents
+                    - logs:GetLogEvents
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-dev-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-dev-${AppName}-*:*"
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-preprod-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-preprod-${AppName}-*:*"
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-prod-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:/aws/lambda/${ProjectName}-prod-${AppName}-*:*"
           - !Ref AWS::NoValue
         # MSK Serverless does not return broker addresses to CloudFormation, so the pipeline
         # looks them up and passes them to the stacks that connect to Kafka. Read-only.
@@ -691,6 +712,18 @@ Resources:
               - lambda:GetEventSourceMapping
               - lambda:ListEventSourceMappings
             Resource: "*"
+          # CloudFormation tags every trigger it creates (its aws:cloudformation:* tags plus
+          # the stack tags), which needs lambda:TagResource on the trigger. Trigger ARNs are
+          # random IDs, so they cannot be limited by name; tags are labels only here (no
+          # permission depends on a trigger's tags), and creating or changing a trigger is
+          # still limited to the app's own functions above.
+          - Sid: TagTriggers
+            Effect: Allow
+            Action:
+              - lambda:TagResource
+              - lambda:UntagResource
+              - lambda:ListTags
+            Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:event-source-mapping:*"
           - Sid: GuardrailsForTheAgent
             Effect: Allow
             Action:
