@@ -161,6 +161,38 @@ Resources:
                     - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-dev-${AppName}-*"
                     - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-preprod-${AppName}-*"
                     - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-prod-${AppName}-*"
+                # Pipeline buttons that run the application's own functions (for example the
+                # fraud team's "send payments" demo). Never another application's functions.
+                - Sid: InvokeOwnFunctions
+                  Effect: Allow
+                  Action: lambda:InvokeFunction
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-dev-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-preprod-${AppName}-*"
+                    - !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:${ProjectName}-prod-${AppName}-*"
+          - !Ref AWS::NoValue
+        # MSK Serverless does not return broker addresses to CloudFormation, so the pipeline
+        # looks them up and passes them to the stacks that connect to Kafka. Read-only.
+        - !If
+          - MskEnabled
+          - PolicyName: read-own-kafka-brokers
+            PolicyDocument:
+              Version: "2012-10-17"
+              Statement:
+                - Sid: DescribeOwnKafkaClusters
+                  Effect: Allow
+                  Action: kafka:DescribeClusterV2
+                  Resource:
+                    - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-dev-${AppName}-*/*"
+                    - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-preprod-${AppName}-*/*"
+                    - !Sub "arn:${AWS::Partition}:kafka:${AWS::Region}:${AWS::AccountId}:cluster/${ProjectName}-prod-${AppName}-*/*"
+                # GetBootstrapBrokers has no resource type in IAM, so it cannot be limited to
+                # one cluster. Read-only: addresses give no access, since Kafka sign-in is IAM
+                # and this role has no kafka-cluster (data) permissions at all.
+                - Sid: ReadKafkaBrokerAddresses
+                  Effect: Allow
+                  Action: kafka:GetBootstrapBrokers
+                  Resource: "*"
           - !Ref AWS::NoValue
       Tags:
         - {Key: Project, Value: !Ref ProjectName}
@@ -350,14 +382,28 @@ Resources:
               - logs:ListTagsLogGroup
               - logs:AssociateKmsKey
               - logs:DisassociateKmsKey
+              - logs:PutMetricFilter       # dashboards count decisions from the logs
+              - logs:DeleteMetricFilter
             Resource:
               - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-dev-${AppName}-*"
               - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-preprod-${AppName}-*"
               - !Sub "arn:${AWS::Partition}:logs:${AWS::Region}:${AWS::AccountId}:log-group:*${ProjectName}-prod-${AppName}-*"
           - Sid: DescribeLogGroups
             Effect: Allow
-            Action: logs:DescribeLogGroups
+            Action:
+              - logs:DescribeLogGroups
+              - logs:DescribeMetricFilters
             Resource: "*"
+          - Sid: OwnDashboards
+            Effect: Allow
+            Action:
+              - cloudwatch:PutDashboard
+              - cloudwatch:GetDashboard
+              - cloudwatch:DeleteDashboards
+            Resource:
+              - !Sub "arn:${AWS::Partition}:cloudwatch::${AWS::AccountId}:dashboard/${ProjectName}-dev-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:cloudwatch::${AWS::AccountId}:dashboard/${ProjectName}-preprod-${AppName}-*"
+              - !Sub "arn:${AWS::Partition}:cloudwatch::${AWS::AccountId}:dashboard/${ProjectName}-prod-${AppName}-*"
           - Sid: CreateOwnRolesOnlyWithBoundary  # no boundary, no role
             Effect: Allow
             Action:
@@ -427,7 +473,6 @@ Resources:
               - kafka:DescribeClusterV2
               - kafka:DescribeClusterOperation
               - kafka:DescribeClusterOperationV2
-              - kafka:GetBootstrapBrokers
               - kafka:UpdateClusterConfiguration
               - kafka:UpdateBrokerCount
               - kafka:UpdateBrokerStorage
@@ -461,6 +506,9 @@ Resources:
               - kafka:ListClustersV2
               - kafka:ListConfigurations
               - kafka:ListKafkaVersions
+              # No resource type in IAM: can only be granted on "*". Read-only; the
+              # addresses alone give no access (Kafka sign-in is IAM per topic and group).
+              - kafka:GetBootstrapBrokers
             Resource: "*"
           - Sid: MskServiceLinkedRole
             Effect: Allow
