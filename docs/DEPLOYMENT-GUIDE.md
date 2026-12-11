@@ -31,8 +31,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 14 | `fraud-base` in `payment-fraud-platform/infra/`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role; shared templates `ci-v2` (`CAPABILITIES`) | ✅ Done |
 | 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand (▶ / ■); MSK VPC endpoint permission; $20 account budget alert | ✅ Done (proven, then destroyed) |
 | 16 | Backend code: fraud rules, simulator, scoring Lambda handler (27 tests); scoring image built, smoke-tested and pushed to ECR by the pipeline; OS updates took the scan from 55 findings to 0 | ✅ Done |
-| 17 | `fraud-data`: DynamoDB, S3, Athena; scoring Lambda reads Kafka; simulator Lambda and live feed; first payment scored end to end (**MVP**) | ⏳ Next |
-| 18 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | Planned (after the MVP) |
+| 17 | `fraud-data` (DynamoDB, S3, Athena) and `fraud-processing` (scoring Lambda with its Kafka trigger, simulator Lambda, dashboard); live demo: 1,000 payments scored end to end (**MVP**) | ✅ Done (demo 2026-12-11, then destroyed) |
+| 18 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | ⏳ Next |
 
 The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
 
@@ -2031,6 +2031,109 @@ This shows the rules match the simulator's patterns, not real-world accuracy; th
 
 ---
 
+## Step 17: fraud-data and the running system, the first live demo (MVP)
+
+### What
+The fraud system running end to end in AWS: payments go into Kafka, a Lambda scores them, the decisions are saved and can be queried with SQL. Built in `payment-fraud-platform` in small merge requests, with two small permission changes here in the bootstrap. Proven on 2026-12-11 with 1,000 payments, then destroyed again.
+
+| Part | Where | What it is |
+|---|---|---|
+| **17a** `fraud-data` (always on, about $0 idle) | `infra/products/fraud-data/` | DynamoDB `pfp-<env>-fraud-decisions` (key `payment_id`, index by card and time, stream for the agent later) and `pfp-<env>-fraud-profiles` (key `card_id`); S3 data lake; Glue table with partition projection on `dt`; Athena workgroup with a 1 GB per-query limit; fraud KMS key on everything |
+| **17b** code | `src/pfp/storage.py`, `profiles.py`, `producer.py`, `src/scripts/live_feed.py` | Save decisions to DynamoDB and S3 (idempotent), card profiles in DynamoDB, the Kafka sender (IAM sign-in), a live feed that follows the scoring Lambda's logs |
+| **17c-2** simulator entry point | `services/simulator/simulator_handler.py` | One image, two functions: the same image runs the simulator with another command |
+| **17c-1, 17c-3, 17c-4a** permissions | `bootstrap/*.yaml` here, `fraud-base` there | Pipeline may invoke its functions, look up brokers, tag triggers; simulator role and security group (Kafka write-only); scoring role fixes |
+| **17c-4b** `fraud-processing` (on demand) | `infra/products/fraud-processing/` | Scoring Lambda + its Kafka trigger (provisioned mode, 1 poller), simulator Lambda, log groups, decision counts, dashboard `pfp-<env>-fraud-live` |
+| **17d** the demo | pipeline buttons | ▶ deploy Kafka, ▶ deploy processing, ▶ send payments, ■ destroy both |
+
+```mermaid
+flowchart LR
+  BTN["▶ send-payments:dev<br/>(GitLab, deploy role)"] -->|invoke| SIM["simulator Lambda<br/>Kafka write-only"]
+  SIM -->|"IAM sign-in, 9098"| K[("MSK Serverless<br/>topic payments.raw")]
+  K --> T["Kafka trigger<br/>1 poller, batches of 100"]
+  T --> SC["scoring Lambda<br/>rules + profiles"]
+  SC --> DDB[("DynamoDB<br/>decisions, profiles")]
+  SC --> S3[("S3 data lake<br/>dt=YYYY-MM-DD")]
+  S3 --> ATH["Athena SQL"]
+  SC -.logs.-> CW["CloudWatch<br/>live feed, dashboard"]
+
+  classDef ondemand fill:#fff4e5,stroke:#b26b00,color:#4a2c00
+  classDef always fill:#eeedfe,stroke:#534ab7,color:#26215c
+  class SIM,K,T,SC,CW ondemand
+  class DDB,S3,ATH always
+```
+
+### Why
+| Decision | Reason |
+|---|---|
+| **DynamoDB, not Aurora**, for decisions and profiles | Every read and write is by one key (`payment_id`, `card_id`): a key-value pattern. On-demand DynamoDB costs nothing when idle, needs no VPC connection management from Lambda, and scales per request. Aurora would add a database cluster (and its hourly cost), connection pooling for Lambda (RDS Proxy) and schema migrations, for no query we need. SQL analysis is done in Athena on S3 instead |
+| **S3 + Athena** for history | Cheap storage for every decision, SQL without a database server, partitioned by day so queries read only what they need |
+| **Two on-demand stacks** (Kafka, processing) and two always-on stacks (base, data) | What costs money by the hour exists only during a session; the data survives |
+| **Provisioned mode** for the trigger | The default (on-demand) poller needs Lambda and STS interface endpoints from private subnets without NAT (about $0.04 per hour each, per subnet). One provisioned poller works without them, at about $0.19 per hour |
+| **A separate simulator role** | The sender may only write to one topic; it can't read Kafka, the tables or S3. The scoring role can't write to Kafka |
+| **The pipeline passes the session values** | MSK Serverless gives CloudFormation no broker addresses, and the image changes per commit; the deploy job looks both up, prints them, and adds them to a copy of the parameter file |
+
+### How
+**17a** deployed `fraud-data` automatically after `fraud-base`. **17b** added the storage code with fake AWS in tests (moto), so saving was proven before any table existed. Writes are idempotent: a decision's key is its `payment_id`, and an S3 file's name is a hash of the batch's Kafka positions, so a retried batch overwrites instead of duplicating.
+
+**17c, permissions, checked before they were needed.** Every role was checked with the IAM policy simulator against the calls the code really makes, including the permissions boundary. That found four problems before deployment and one only a live call could show:
+
+| Problem | Found by | Fix |
+|---|---|---|
+| `kafka:GetBootstrapBrokers` scoped to the cluster never works | A live call (13 of 14 checks passed) | The action has **no resource type** in IAM; it must be on `"*"` (read-only; addresses give no access with IAM sign-in). Fixed in the deploy role, the boundary and the scoring role |
+| The boundary lacked `kafka-cluster:WriteDataIdempotently` | Simulator with the boundary | Added (17c-3a). Without it, the producer's safe retries would be denied |
+| The scoring role couldn't `dynamodb:BatchWriteItem` | Comparing the role with the code's calls | Added; the first real batch would have failed |
+| `deploy:fraud-base:dev` rolled back: "Invalid rule description" | The deploy itself | An apostrophe in a security group rule description; EC2 allows only a few characters there and no linter checks it. Reworded, plus a test over every template |
+| The execution role couldn't tag the Kafka trigger | Simulator, before the first deploy | CloudFormation tags every trigger it creates; added tag permissions on event source mappings (17c-4a) |
+
+Network: the simulator's security group has **one outbound rule**, Kafka on 9098; the MSK security group accepts 9098 from the scoring Lambda, the simulator, and **itself** (the trigger's pollers connect with the cluster's own security group).
+
+**17d, the demo** (dev, 2026-12-11, about 50 minutes, about $1):
+
+| Check | Result |
+|---|---|
+| Sent | 1,000 payments in 66.6 s (15 per second), run `r…` with 78 injected fraud payments (65 burst, 9 spike, 4 travel) |
+| Decided | **922 APPROVE, 43 REVIEW, 35 BLOCK**, exactly the local rehearsal; 0 errors |
+| Saved | 1,000 decisions and 100 card profiles in DynamoDB; 312 files (545 KB) in S3 |
+| Queried | Athena: the same counts, average risk 0.01 / 0.42 / 0.88 |
+| Destroyed | Both on-demand stacks deleted; verified 0 clusters, Lambdas, triggers, network interfaces; decisions kept |
+
+**A lesson from the numbers: small files.** 1,000 payments made 312 S3 files, because each small batch writes one file per day it covers. At scale, many small files make Athena slow and costly. Fixes for later: a longer batching window (fewer, bigger batches) or a daily compaction job (for example Glue or an Athena `INSERT INTO` into a Parquet table).
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Cheap to keep, cheap to show | About $1 per month idle; about $1 per hour during a demo; zero when destroyed |
+| Repeatable | The same code gave the same 922 / 43 / 35 locally and in AWS; every session is buttons in the pipeline |
+| Least privilege, proven | Each function has its own role; each role was simulated, including the cases that must be denied |
+| Nothing by hand | Every create and delete went through a pipeline job; bootstrap changes through reviewed change sets |
+
+### Other options
+| Option | Why not (here) |
+|---|---|
+| Aurora PostgreSQL (Serverless v2) | Hourly minimum cost, connection management from Lambda, migrations; our access is by key. Good when you need joins and transactions across tables |
+| Kinesis Data Streams instead of MSK | Simpler and cheaper for AWS-only consumers; Kafka was chosen to show the industry-standard API and consumer groups |
+| On-demand trigger mode | Needs Lambda and STS interface endpoints in a no-NAT VPC; provisioned mode is cheaper for a short demo |
+| A NAT gateway | Removed in Step 10; about $33 per month per gateway for traffic the endpoints already handle |
+| Keep everything running | MSK Serverless alone is about $550 per month |
+| Firehose to S3 | Batches into bigger files automatically; one more service, and the Lambda already has each decision |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| Access denied for `GetBootstrapBrokers` although the cluster ARN is allowed | The action has no resource type | Allow it on `"*"` |
+| A role is allowed in its policy but still denied | The permissions boundary doesn't allow it | Check both; the simulator takes the boundary as input |
+| Stack rolls back with "Invalid rule description" | Characters EC2 rejects (an apostrophe) | Plain text; our test checks every template |
+| Trigger creation fails on tagging | CloudFormation tags event source mappings | `lambda:TagResource` on `event-source-mapping:*` for the execution role |
+| Decisions don't appear right after deploy | MSK Serverless creates no topics; the trigger waits | The deploy job creates the topic with the simulator; the trigger starts from the oldest message, so nothing is lost |
+| A redeploy wants to replace the trigger | New Kafka cluster, new ARN | Destroy processing before Kafka; a session starts with both gone |
+| Destroying processing takes 10-20 minutes | AWS removes VPC Lambdas' network interfaces slowly | Normal; no cost while waiting |
+| Many tiny S3 files | Small batches | Longer batching window or compaction |
+
+### Interview answer
+> "The MVP runs a real-time fraud pipeline on AWS: a simulator Lambda sends payments to MSK Serverless, a Kafka trigger feeds a scoring Lambda, and decisions go to DynamoDB and to S3 for Athena. Everything is CloudFormation through GitLab with OIDC; the Kafka and processing stacks exist only during a demo and cost about a dollar an hour. I chose DynamoDB over Aurora because every access is by key, it's free when idle and needs no connection pooling from Lambda; SQL analysis happens in Athena. Before deploying I simulated every role against the calls the code makes, which caught a missing batch-write permission and a tagging permission the trigger needs, and a live test found that GetBootstrapBrokers can't be scoped to a cluster. The demo scored 1,000 payments in about a minute with exactly the results of the local rehearsal, then everything was torn down to zero."
+
+---
+
 ## Concepts
 
 ### What the bootstrap is
@@ -2529,3 +2632,21 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q51. Your new image has 24 high vulnerabilities but your code has none. What do you do?**
 > Check where they are: all were OS packages in the AWS base image, which lags behind security releases. I added an OS upgrade to the Dockerfile; Amazon Linux 2023 locks updates to the image's release, so it needs `--releasever=latest`. The next scan was clean. I'd also block deploys on critical findings, use enhanced scanning to cover language packages, and rebuild regularly so patches arrive even without code changes.
+
+**Q52. Why DynamoDB and not Aurora for the fraud decisions?**
+> Every access is by one key: a decision by `payment_id`, a profile by `card_id`. That's a key-value pattern, and on-demand DynamoDB costs nothing when idle, scales per request and needs no connection pooling from Lambda. Aurora would add an hourly cluster, RDS Proxy for Lambda connections and schema migrations, for queries we don't run. History goes to S3 and is queried with Athena. If we needed joins and transactions across many tables, Aurora would be the right choice.
+
+**Q53. Your Lambda role allows `kafka:GetBootstrapBrokers` on the cluster ARN, but the call is denied. Why?**
+> That action has no resource type in IAM, so a statement scoped to a cluster never matches; it must be granted on `"*"`. It's read-only, and with IAM sign-in the addresses give no access by themselves. I check the AWS service authorization reference for any action that's denied despite a matching ARN, and I check the permissions boundary too, because both must allow it.
+
+**Q54. A CloudFormation update rolled back with "Invalid rule description". What happened?**
+> A security group rule description contained an apostrophe; EC2 accepts only letters, numbers, spaces and a few symbols there, and neither cfn-lint nor template validation checks it. The rollback left the stack exactly as before. I reworded it and added a unit test that checks every security group description in every template, proved by running it against the broken version.
+
+**Q55. How does a Lambda read from MSK in a private subnet without NAT?**
+> With an event source mapping. In the default on-demand mode, its pollers need Lambda and STS interface endpoints when there's no NAT. In provisioned mode, the pollers run with the cluster's own network setup, so the MSK security group must accept traffic from itself. I used one provisioned poller: about 19 cents an hour, no extra endpoints. The function's role needs the Kafka read actions, `DescribeClusterV2`, `GetBootstrapBrokers` and the network interface permissions.
+
+**Q56. How do you make a retried Kafka batch safe?**
+> Make every write idempotent. Each decision is stored under its `payment_id`, so a rewrite replaces the same item, and the S3 file name is a hash of the batch's Kafka positions, so the same batch produces the same file. A failed save raises an error so Kafka redelivers the batch, while one unreadable record is logged and skipped so it can't block the partition. The producer uses idempotent writes too.
+
+**Q57. 1,000 payments produced 312 files in S3. Is that a problem?**
+> At demo size, no; at scale, yes. Athena pays per file opened and per byte scanned, so many tiny files make queries slow and costly. Each small batch wrote one file per day it covered. Options: a longer batching window for bigger batches, Firehose to buffer into larger objects, or a daily compaction job into Parquet.
