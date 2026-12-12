@@ -2134,6 +2134,23 @@ Network: the simulator's security group has **one outbound rule**, Kafka on 9098
 
 ---
 
+## Step 18: the risk analytics portal on EKS (in progress)
+
+The portal team's Streamlit page runs on Amazon EKS, created on demand like Kafka, and **reads** the fraud decisions from DynamoDB. Built in small merge requests: 18a pipeline roles and EKS permissions, 18b portal base (KMS, ECR, pod role), 18c the app and image, 18d the EKS cluster stack, 18e Helm and a live demo, 18f notes. Full notes come with 18f.
+
+### 18a: the portal's pipeline roles and EKS permissions
+
+| | |
+|---|---|
+| **What** | Two bootstrap stacks applied by an administrator: `pfp-bootstrap-portal` (the reusable `app-pipeline-roles.yaml`, no MSK or Lambda permissions) and `pfp-bootstrap-portal-eks` (new `app-eks-roles.yaml`) |
+| **Why** | The portal pipeline needs its own way into AWS, and EKS needs two roles (control plane, worker nodes) that an application should not be able to edit |
+| **How** | The EKS cluster and node roles are **platform owned**: named `pfp-eks-portal-*`, outside the `pfp-<env>-portal-*` pattern the portal may change, so the portal can only pass them to EKS. The execution role gets `pfp-portal-exec-eks`; the deploy role gets `pfp-portal-deploy-eks` (describe its own cluster, for `helm`) |
+| **Kubernetes access** | Only two principals may get an access entry: the portal deploy role and one administrator (`ClusterViewerArn`, kept in SSM, never committed). Only `AmazonEKSEditPolicy` or `AmazonEKSViewPolicy`, only in the namespace `portal`. The cluster must be created with `BootstrapClusterCreatorAdminPermissions: false`, so nobody holds cluster admin |
+| **Why a second template** | The pipeline roles template plus EKS was 52,477 bytes, over the 51,200-byte limit of `--template-body`. A separate template keeps the fraud team's template unchanged and each file small |
+| **Checked before applying** | yamllint, cfn-lint, `validate-template`, IAM Access Analyzer (0 findings), policy simulator 32/32 (allowed: own cluster, node group, pod role link, namespace access; denied: fraud cluster, other principals, cluster admin, cluster scope, other namespaces, passing roles to the wrong service, editing the EKS roles) |
+| **Common problems** | `eks:CreateCluster` has **no resource type** in IAM, so a cluster name cannot limit it: the simulator showed implicitDeny on the cluster ARN. It is limited by conditions instead (`aws:RequestTag/App`, `eks:bootstrapClusterCreatorAdminPermissions`); every later action is limited by name |
+| **Interview answer** | "Application teams build their own EKS clusters, but the cluster and node roles belong to the platform team, so a team can use them and never widen them. Kubernetes access is decided at creation time by IAM conditions on access entries: only the pipeline and one viewer, edit or view, in the team's own namespace. Nobody gets cluster admin, not even the role that created the cluster." |
+
 ## Concepts
 
 ### What the bootstrap is
@@ -2187,7 +2204,7 @@ flowchart TB
 | 13a | Permissions boundary added |
 | 13b | `pfp-bootstrap-fraud` created from the reusable template |
 | 15 | MSK VPC endpoint permission (tag-scoped) added to `pfp-bootstrap-fraud`; `pfp-bootstrap-budget` created (account cost budget) |
-| 18 | `pfp-bootstrap-portal` (planned), same template |
+| 18a | `pfp-bootstrap-portal` created from the reusable template; `pfp-bootstrap-portal-eks` created from the new `app-eks-roles.yaml` (EKS roles and namespace-only Kubernetes access) |
 
 In larger organisations the same job is done by a landing zone (AWS Control Tower, Account Factory) that gives every new account its baseline roles, or by a separate, tightly trusted bootstrap pipeline owned by the platform team.
 
