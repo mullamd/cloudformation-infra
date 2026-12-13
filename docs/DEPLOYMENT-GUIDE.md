@@ -32,7 +32,8 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand (▶ / ■); MSK VPC endpoint permission; $20 account budget alert | ✅ Done (proven, then destroyed) |
 | 16 | Backend code: fraud rules, simulator, scoring Lambda handler (27 tests); scoring image built, smoke-tested and pushed to ECR by the pipeline; OS updates took the scan from 55 findings to 0 | ✅ Done |
 | 17 | `fraud-data` (DynamoDB, S3, Athena) and `fraud-processing` (scoring Lambda with its Kafka trigger, simulator Lambda, dashboard); live demo: 1,000 payments scored end to end (**MVP**) | ✅ Done (demo 2026-12-11, then destroyed) |
-| 18 | `risk-analytics-portal/infra/`: KMS key, EKS, ECR, pod role; portal running | ⏳ Next |
+| 18 | `risk-analytics-portal`: pod role and ECR (`portal-base`), Streamlit page and image, EKS cluster on demand (`portal-eks`), Helm chart; laptop GitLab runner | ✅ Done (proven 2026-12-13, then destroyed) |
+| 19 | Fraud Investigation Agent: an AI agent that explains REVIEW and BLOCK payments | ⏳ Next |
 
 The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
 
@@ -2134,9 +2135,48 @@ Network: the simulator's security group has **one outbound rule**, Kafka on 9098
 
 ---
 
-## Step 18: the risk analytics portal on EKS (in progress)
+## Step 18: the risk analytics portal on EKS
 
-The portal team's Streamlit page runs on Amazon EKS, created on demand like Kafka, and **reads** the fraud decisions from DynamoDB. Built in small merge requests: 18a pipeline roles and EKS permissions, 18b portal base (KMS, ECR, pod role), 18c the app and image, 18d the EKS cluster stack, 18e Helm and a live demo, 18f notes. Full notes come with 18f.
+### What
+The portal team's Streamlit page runs on Amazon EKS and **reads** the fraud decisions from DynamoDB. The cluster is created on demand, like Kafka. Proven on 2026-12-13 with the 1,000 real decisions from Step 17, then destroyed again.
+
+| Part | Where | What it is |
+|---|---|---|
+| **18a** roles | `bootstrap/` here | The portal's pipeline roles and its EKS permissions |
+| **18b** `portal-base` (always on, about $0) | portal repo, `infra/products/portal-base/` | ECR repository and the pod's read-only role. No KMS key: the portal stores no data |
+| **18c** app and image | `app/` | The page, its tests, and an image that runs as a normal user (10001) |
+| **18d** `portal-eks` (on demand) | `infra/products/portal-eks/` | EKS 1.37, one private t3.medium node, five add-ons, who may enter: 11 resources |
+| **18e** Helm chart | `helm/portal/` | How Kubernetes runs the image; manual job `deploy:portal-app:dev` |
+| **Laptop runner** | Docker Desktop | Runs the pipeline jobs without using GitLab's free minutes |
+
+```mermaid
+flowchart LR
+  DEV["Push or button<br/>in GitLab"] --> RUN["Laptop runner<br/>(Docker)"]
+  RUN -->|"OIDC, no keys"| CFN["CloudFormation<br/>cluster, node, access"]
+  RUN -->|"helm upgrade"| POD
+  CFN --> EKS
+  subgraph EKS["EKS cluster, on demand"]
+    POD["Portal pod<br/>namespace portal"]
+  end
+  ECR["ECR image"] --> POD
+  POD -->|"Pod Identity, read only"| DDB[("DynamoDB<br/>decisions, profiles")]
+  ME["Browser on the laptop"] -->|"kubectl port-forward"| POD
+
+  classDef ondemand fill:#fff4e5,stroke:#b26b00,color:#4a2c00
+  classDef always fill:#eeedfe,stroke:#534ab7,color:#26215c
+  class CFN,POD ondemand
+  class ECR,DDB always
+```
+
+### Why
+| Decision | Reason |
+|---|---|
+| **EKS for one page** | To show Kubernetes skills. For one small page alone, a simpler service such as ECS Fargate would be the right choice; say so in an interview |
+| **On demand** | About $0.28 per hour while on (cluster $0.10, node $0.04, network endpoints $0.13), about $200 if forgotten for a month |
+| **CloudFormation for the cluster, Helm for the app** | The cluster changes rarely and belongs with the other AWS resources; the app changes often and needs Kubernetes features such as health checks and rollback |
+| **No public address** | `kubectl port-forward` opens a private tunnel. No load balancer to pay for or protect |
+| **EKS Pod Identity** | The pod gets temporary credentials for one read-only role. No AWS keys, and no role ARN in the chart |
+| **Standard support policy** | The default, extended support, costs six times more per hour once a Kubernetes version is old |
 
 ### 18a: the portal's pipeline roles and EKS permissions
 
@@ -2145,11 +2185,131 @@ The portal team's Streamlit page runs on Amazon EKS, created on demand like Kafk
 | **What** | Two bootstrap stacks applied by an administrator: `pfp-bootstrap-portal` (the reusable `app-pipeline-roles.yaml`, no MSK or Lambda permissions) and `pfp-bootstrap-portal-eks` (new `app-eks-roles.yaml`) |
 | **Why** | The portal pipeline needs its own way into AWS, and EKS needs two roles (control plane, worker nodes) that an application should not be able to edit |
 | **How** | The EKS cluster and node roles are **platform owned**: named `pfp-eks-portal-*`, outside the `pfp-<env>-portal-*` pattern the portal may change, so the portal can only pass them to EKS. The execution role gets `pfp-portal-exec-eks`; the deploy role gets `pfp-portal-deploy-eks` (describe its own cluster, for `helm`) |
-| **Kubernetes access** | Only two principals may get an access entry: the portal deploy role and one administrator (`ClusterViewerArn`, kept in SSM, never committed). Only `AmazonEKSEditPolicy` or `AmazonEKSViewPolicy`, only in the namespace `portal`. The cluster must be created with `BootstrapClusterCreatorAdminPermissions: false`, so nobody holds cluster admin |
+| **Kubernetes access** | Only two principals may get an access entry: the portal deploy role and one administrator (`ClusterViewerArn`, kept in SSM, never committed). Only `AmazonEKSEditPolicy` or `AmazonEKSViewPolicy`, only in the namespace `portal` (one later exception: the administrator may view the whole dev cluster, see Common problems). The cluster must be created with `BootstrapClusterCreatorAdminPermissions: false`, so nobody holds cluster admin |
 | **Why a second template** | The pipeline roles template plus EKS was 52,477 bytes, over the 51,200-byte limit of `--template-body`. A separate template keeps the fraud team's template unchanged and each file small |
 | **Checked before applying** | yamllint, cfn-lint, `validate-template`, IAM Access Analyzer (0 findings), policy simulator 32/32 (allowed: own cluster, node group, pod role link, namespace access; denied: fraud cluster, other principals, cluster admin, cluster scope, other namespaces, passing roles to the wrong service, editing the EKS roles) |
 | **Common problems** | `eks:CreateCluster` has **no resource type** in IAM, so a cluster name cannot limit it: the simulator showed implicitDeny on the cluster ARN. It is limited by conditions instead (`aws:RequestTag/App`, `eks:bootstrapClusterCreatorAdminPermissions`); every later action is limited by name |
 | **Interview answer** | "Application teams build their own EKS clusters, but the cluster and node roles belong to the platform team, so a team can use them and never widen them. Kubernetes access is decided at creation time by IAM conditions on access entries: only the pipeline and one viewer, edit or view, in the team's own namespace. Nobody gets cluster admin, not even the role that created the cluster." |
+
+### 18b and 18c: the portal's base, page and image
+- The pod role can only **read** two tables, and only a pod in namespace `portal` with service account `portal-reader` can use it.
+- The page shows totals, the riskiest payments first, why payments were stopped, and one card's history. A test found a real bug: pandas guessed the date format from the first row and silently dropped times without milliseconds.
+- The pipeline builds the image, starts it, checks that it isn't root, and **draws the whole page with a made-up payment**. A health check alone isn't enough: it stays green even when the page is broken. Only then is the image pushed to ECR, tagged with the commit.
+
+### 18d: the cluster
+| Choice | Detail |
+|---|---|
+| Nobody is cluster admin | `BootstrapClusterCreatorAdminPermissions: false`. The pipeline and one person may change things only in namespace `portal` |
+| Who creates the namespace? | Nobody has the right to. The `metrics-server` add-on is installed **into** `portal`, which makes EKS create it. The AWS documentation wasn't clear about this, so the first real run had to prove it. It worked |
+| Fail early | The template reads an SSM parameter that exists only while the network endpoints are on. If they are off, the deploy stops at once instead of waiting for a node that can't join |
+| Private node | No public address; it pulls images and joins through the interface endpoints of Step 12 |
+
+**Turn it on and off.** The order matters:
+
+| On | Off |
+|---|---|
+| 1. Endpoints on (`EnableInterfaceEndpoints` = `"true"`, merge) | 1. ■ `destroy:portal-eks:dev` |
+| 2. ▶ `deploy:portal-eks:dev` (about 12 minutes) | 2. Endpoints off (`"false"`, merge). The pipeline **stops on purpose**: it would remove 15 resources |
+| 3. ▶ `deploy:portal-app:dev` | 3. New pipeline on `main` with `ALLOW_DESTRUCTIVE_CHANGES` = `true` |
+
+### 18e: Helm
+Helm installs a *chart*: templates plus a settings file (`values.yaml`). Think of an empty apartment (the cluster) and movers with a list (Helm).
+
+| In the chart | Why |
+|---|---|
+| Not root, no extra rights, read-only file system (only `/tmp` is writable) | A break-in can't change the app |
+| Startup, readiness and liveness checks on `/_stcore/health` | Kubernetes ignores the Docker `HEALTHCHECK`. The page answers "the server is up", not "DynamoDB works", so a database problem doesn't restart the pod |
+| Required settings (image, table names) | An empty setting stops the deploy; a pipeline check proves it |
+
+The job installs the **newest image in ECR** (a commit that doesn't change `app/` builds no image), waits until the pod is healthy, and otherwise prints the reason, puts the previous version back and fails.
+
+**Tested for free first.** The chart and the real job script ran against a throwaway Kubernetes 1.37 (k3s in Docker) with the pipeline's limited rights: install, update, a broken image on update (old version restored), a broken first install (removed), cluster off (clear message). Only Pod Identity and the real tables needed AWS.
+
+### The laptop runner
+**What.** A *runner* is the machine that runs pipeline jobs. GitLab Runner is a small program that lets your own computer do it.
+
+**Why.** Only 90 of the 400 free GitLab minutes were left for the month. If they ran out while the cluster was on, the destroy button wouldn't work.
+
+| | Way 1: GitLab's machines | Way 2: your own runner |
+|---|---|---|
+| Cost | 400 free minutes a month, then paid | Free |
+| Setup | None | About 30 minutes, once |
+| Computer must be on | No | Yes, awake, with Docker Desktop running |
+| Security | A fresh machine for every job | **Jobs run on your computer**; only run code you trust |
+
+**How** (Docker Desktop running):
+
+1. Start the runner program:
+
+```powershell
+docker run -d --name gitlab-runner --restart unless-stopped -v gitlab-runner-config:/etc/gitlab-runner -v /var/run/docker.sock:/var/run/docker.sock gitlab/gitlab-runner:latest
+```
+
+2. In GitLab: group → **Build → Runners → Create group runner**. Leave **Tags** empty, tick **Run untagged jobs**, description `laptop-runner`. GitLab shows a token **once**.
+3. Connect them; paste the token when asked:
+
+```powershell
+docker exec -it gitlab-runner gitlab-runner register --url https://gitlab.com --executor docker --docker-image python:3.12-slim --docker-privileged --docker-volumes /certs/client --docker-volumes /cache
+```
+
+4. Group → **Settings → CI/CD → Runners**: turn **instance runners** off, and allow projects to override (the backup path).
+
+`--docker-privileged` and `/certs/client` are needed only by the image build jobs (Docker-in-Docker). AWS sign-in is still OIDC with temporary credentials, so no AWS keys are stored on the laptop.
+
+**The token works like a password.** If it was shown in a screenshot or chat, replace it: `docker exec gitlab-runner gitlab-runner reset-token --all-runners`. **Before a repository becomes public, remove or pause this runner**: a privileged runner gives a job strong access to the computer.
+
+### Result (dev, 2026-12-13, about 2 hours, about $0.50)
+| Check | Result |
+|---|---|
+| Cluster | Third try: 11 resources in 12 minutes; node and five add-ons active |
+| Namespace `portal` | Created by the add-on, as planned |
+| Portal | Healthy; signed in as `pfp-dev-portal-reader-role`; 1,000 decisions read (922 / 43 / 35) |
+| A write from the pod | Denied |
+| Destroyed | 0 clusters, nodes, disks, load balancers and interface endpoints |
+
+### Two failed tries, one missing role
+The node group failed twice with `missing permissions for 'iam:GetRole'` on `AWSServiceRoleForAmazonEKSNodegroup`, the role AWS uses to manage nodes. The account had never had a node group, so the role **did not exist**.
+
+| Try | What happened |
+|---|---|
+| 1 | The pipeline's role had no `iam:GetRole` on service roles. Added, limited to `role/aws-service-role/eks-nodegroup.amazonaws.com/*` |
+| 2 | Same error, although the policy simulator said *allowed*. CloudTrail showed the refused request: `role AWSServiceRoleForAmazonEKSNodegroup`, **without a path**. A role that doesn't exist has no path, so a permission limited by path can't match |
+| 3 | An administrator created the role once per account (`aws iam create-service-linked-role --aws-service-name eks-nodegroup.amazonaws.com`). The narrow permission then matched, with no extra rights for the pipeline |
+
+The simulator answers the question you ask. CloudTrail shows the question AWS really asked.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Least privilege at three levels | IAM (pipeline), Kubernetes (namespace only), pod (read-only role) |
+| Cheap | About $0 when off; one demo costs less than a dollar |
+| Failures are handled | A bad install undoes itself; a failed cluster rolls back; removals need a "yes" |
+| Repeatable | Every create and delete is a pipeline job |
+
+### Other options
+| Option | Why not (here) |
+|---|---|
+| ECS Fargate | Simpler and cheaper for one page; EKS was chosen to show Kubernetes |
+| EKS Auto Mode or Fargate nodes | Less to manage; a managed node group shows how nodes join a private network |
+| Argo CD or Flux (GitOps) | Best with many apps and an always-on cluster; this one lives for an hour |
+| IRSA instead of Pod Identity | Needs an OIDC provider per cluster; this cluster is recreated every time |
+| A load balancer with sign-in | Right for real users; costs money and needs a domain |
+| Buying GitLab minutes | $10 per 1,000; simple, but the laptop runner was free |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `missing permissions for 'iam:GetRole'` on the first node group | The service role doesn't exist yet | Create it once per account (above) |
+| The stack is in `ROLLBACK_COMPLETE` and can't be updated | A failed first create must be deleted | ■ `destroy:portal-eks:dev`, then deploy again |
+| The EKS console shows `forbidden ... at the cluster scope` | The console lists **all** namespaces; the person could only see `portal` | The person now also gets `AmazonEKSViewPolicy` for the whole dev cluster: read only, no secrets. Not `AmazonEKSAdminViewPolicy`, which can read secrets |
+| `kubectl` shows an old version after an update | Docker Desktop's copy comes first on the PATH | Use the full path, or put the new one first |
+| Jobs stay **Pending** | Docker Desktop is off, the laptop sleeps, or **Run untagged jobs** isn't ticked | Fix it; waiting jobs then start |
+| `deploy:network:dev` is red when turning endpoints off | The safety check, working | New pipeline with `ALLOW_DESTRUCTIVE_CHANGES` = `true`; Retry would stop again |
+
+### Interview answer
+> "The portal is a Streamlit page on a private EKS cluster that I create only for demos. CloudFormation builds the cluster and Helm installs the app, both from GitLab with short-lived credentials. Nobody is cluster admin: the pipeline can only change one namespace, and the pod uses EKS Pod Identity with a role that can read two DynamoDB tables and nothing else. I tested the chart on a throwaway Kubernetes first, including failed installs. The first cluster failed because a service-linked role didn't exist; the IAM simulator said allowed, but CloudTrail showed the real request, and that led me to the fix."
+
+---
 
 ## Concepts
 
@@ -2205,6 +2365,7 @@ flowchart TB
 | 13b | `pfp-bootstrap-fraud` created from the reusable template |
 | 15 | MSK VPC endpoint permission (tag-scoped) added to `pfp-bootstrap-fraud`; `pfp-bootstrap-budget` created (account cost budget) |
 | 18a | `pfp-bootstrap-portal` created from the reusable template; `pfp-bootstrap-portal-eks` created from the new `app-eks-roles.yaml` (EKS roles and namespace-only Kubernetes access) |
+| 18d | Two reviewed updates of `pfp-bootstrap-portal-eks`: read access to the EKS service roles; read-only view of the whole dev cluster for the administrator (never the pipeline). The EKS node group service role created once for the account |
 
 In larger organisations the same job is done by a landing zone (AWS Control Tower, Account Factory) that gives every new account its baseline roles, or by a separate, tightly trusted bootstrap pipeline owned by the platform team.
 
@@ -2667,3 +2828,30 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q57. 1,000 payments produced 312 files in S3. Is that a problem?**
 > At demo size, no; at scale, yes. Athena pays per file opened and per byte scanned, so many tiny files make queries slow and costly. Each small batch wrote one file per day it covered. Options: a longer batching window for bigger batches, Firehose to buffer into larger objects, or a daily compaction job into Parquet.
+
+**Q58. Why did you use EKS for one small page?**
+> To show Kubernetes, and I say that openly. For one internal page, ECS Fargate would be simpler and cheaper. EKS pays off with many services, teams that already use Kubernetes, or a need for its ecosystem. I kept the cost down by creating the cluster only for demos, about 28 cents an hour.
+
+**Q59. How does your pod get AWS permissions without keys?**
+> With EKS Pod Identity. An association links the namespace and service account to an IAM role, and an agent on the node gives the pod temporary credentials. The role can read two DynamoDB tables and decrypt their key, nothing else. I checked from inside the pod: it read 1,000 decisions, and a write was denied.
+
+**Q60. The IAM policy simulator said "allowed", but AWS denied the call. How did you debug it?**
+> I looked at the real request in CloudTrail. EKS was checking whether its node group service role existed. It didn't, so IAM evaluated the request against the role's name without a path, and my permission was limited by path. The simulator only tested the ARN I typed. I created the service-linked role once for the account instead of widening the pipeline's permission.
+
+**Q61. Who can do what in your cluster?**
+> Nobody is cluster admin, not even the role that created it. EKS access entries give the pipeline and one administrator edit rights in one namespace. The administrator can also view the rest of the dev cluster, without secrets. IAM conditions on the execution role enforce this, so a changed template can't grant more.
+
+**Q62. How do you handle a bad Helm release?**
+> The deploy job waits until the pod passes its health checks. If it doesn't, the job prints the pod's events and logs, rolls back to the last good revision, or removes a failed first install, and then fails so we notice. I tested each case on a local Kubernetes before using AWS.
+
+**Q63. How did you test Kubernetes changes without paying for a cluster?**
+> With k3s in Docker, on the same Kubernetes version as EKS. I ran the real pipeline script against it with a user that had only the pipeline's rights, in a namespace enforcing the restricted pod security standard. Only AWS-specific parts, Pod Identity and the private node, needed the real cluster.
+
+**Q64. Why does your health check not test the database?**
+> If it did, a short DynamoDB problem would make Kubernetes restart healthy pods and make things worse. The probe answers "is the web server alive". Database errors are shown on the page instead. The pipeline covers the gap: before the image is pushed, it draws the whole page with test data, because the health check stays green even when the page is broken.
+
+**Q65. You ran out of free CI minutes. What did you do?**
+> I registered a self-hosted GitLab runner on my own machine with the Docker executor and turned off the shared runners, keeping an override as a backup. Jobs still use OIDC, so no AWS keys are stored there. The trade-off is security: image builds need privileged mode, so the runner must only run trusted code, and I remove it before the repositories become public.
+
+**Q66. Why does your pipeline fail when you turn the endpoints off?**
+> On purpose. The deploy job reads the change set and stops if it would remove or replace anything. To continue, someone starts a new pipeline with an explicit variable, so the decision is recorded. A failed job is cheaper than a deleted resource nobody meant to delete.
