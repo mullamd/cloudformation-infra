@@ -216,7 +216,7 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${ProjectName}-gitlab-${AppName}-deploy-role"
                   - !If [HasClusterViewer, !Ref ClusterViewerArn, !Ref AWS::NoValue]
           # What they may do inside: edit or view, in the application's own namespace
-          # only. Never cluster admin, never another namespace.
+          # only. Never cluster admin. One exception, for the administrator, is below.
           - Sid: NamespaceOnlyEditOrView
             Effect: Allow
             Action: eks:AssociateAccessPolicy
@@ -233,6 +233,21 @@ Resources:
                   - !Sub "arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSViewPolicy"
               ForAllValues:StringEquals:
                 "eks:namespaces": !Ref AppName
+          # The named administrator only: look at (never change) the whole dev cluster, so
+          # the EKS console pages work. View shows no secrets. The pipeline can't get this.
+          - !If
+            - HasClusterViewer
+            - Sid: ViewerReadsWholeCluster
+              Effect: Allow
+              Action: eks:AssociateAccessPolicy
+              Resource: !Sub "arn:${AWS::Partition}:eks:${AWS::Region}:${AWS::AccountId}:access-entry/${ProjectName}-dev-${AppName}-*/*"
+              Condition:
+                StringEquals:
+                  "eks:accessScope": cluster
+                ArnEquals:
+                  "eks:principalArn": !Ref ClusterViewerArn
+                  "eks:policyArn": !Sub "arn:${AWS::Partition}:eks::aws:cluster-access-policy/AmazonEKSViewPolicy"
+            - !Ref AWS::NoValue
           - Sid: ManageOwnAccessEntries
             Effect: Allow
             Action:
