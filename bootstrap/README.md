@@ -38,6 +38,14 @@ Then set the application repository's protected CI/CD variables from the stack o
 
 `app-eks-roles.yaml` is a separate template because the pipeline roles template plus EKS would be larger than the 51,200 bytes CloudFormation accepts from a workstation (`--template-body`). It attaches its policies by name to the roles of `pfp-bootstrap-<app>`, so apply that stack first.
 
+Once per AWS account, before the first node group, create AWS's own role for EKS node groups (free; fails harmlessly if it exists):
+
+```powershell
+aws iam create-service-linked-role --aws-service-name eks-nodegroup.amazonaws.com
+```
+
+Without it the first node group fails with "missing permissions for iam:GetRole": IAM checks a role that does not exist by its name without a path, so the path-limited permission in this template cannot match.
+
 Plan (creates nothing). `ClusterViewerArn` is the administrator who may open the application with `kubectl port-forward`; it is stored in SSM, not in this repository:
 
 ```powershell
@@ -48,7 +56,7 @@ aws cloudformation create-change-set --stack-name pfp-bootstrap-portal-eks --cha
 Then review, execute and turn on termination protection as above. Rules the application's EKS stack must follow, or CloudFormation is refused:
 
 - The cluster is tagged `App=<app>` and created with `BootstrapClusterCreatorAdminPermissions: false` (the execution role never becomes cluster admin).
-- Access entries only for the application's deploy role and the viewer, each with `AmazonEKSEditPolicy` or `AmazonEKSViewPolicy` scoped to the namespace `<app>`.
+- Access entries only for the application's deploy role and the viewer, each with `AmazonEKSEditPolicy` or `AmazonEKSViewPolicy` scoped to the namespace `<app>`. In dev, the viewer (never the pipeline) may also get `AmazonEKSViewPolicy` for the whole cluster: read only, no secrets, so the EKS console works.
 - The cluster and node roles come from SSM: `/pfp/shared/bootstrap/<app>/eks-cluster-role-arn` and `.../eks-node-role-arn`.
 
 ## The cost budget
