@@ -296,6 +296,15 @@ Resources:
                   - eks.amazonaws.com
                   - eks-nodegroup.amazonaws.com
                   - autoscaling.amazonaws.com
+          # Before creating a node group, EKS checks with the caller's permissions whether
+          # the service-linked role already exists. Read only.
+          - Sid: ReadEksServiceLinkedRoles
+            Effect: Allow
+            Action: iam:GetRole
+            Resource:
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/eks.amazonaws.com/*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/eks-nodegroup.amazonaws.com/*"
+              - !Sub "arn:${AWS::Partition}:iam::${AWS::AccountId}:role/aws-service-role/autoscaling.amazonaws.com/*"
 
   # ---------------------------------------------------------------------------
   # Values the application's EKS stack reads from SSM.
