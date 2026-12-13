@@ -4,12 +4,52 @@ The **platform repository** of the payment fraud project: guardrails and the sha
 
 **[Infrastructure overview (diagrams)](docs/OVERVIEW.md)** · **[All documents](docs/README.md)** · [Deployment guide](docs/DEPLOYMENT-GUIDE.md)
 
+## The project in one picture
+
+Think of a building: this repository is the ground, the keys and the safety rules. The two application teams build on top of it.
+
+```mermaid
+flowchart BT
+  subgraph here["cloudformation-infra: this repository"]
+    direction LR
+    NET["Network<br/>private subnets, endpoints"]
+    ACC["Pipeline access<br/>no stored keys, safe limits"]
+    CI["Shared pipeline<br/>check, approve, deploy, delete"]
+  end
+  subgraph fraud["payment-fraud-platform"]
+    direction LR
+    K["Kafka"] --> SC["Fraud scoring<br/>Lambda, 5 rules"] --> DEC[("Decisions")]
+  end
+  subgraph portal["risk-analytics-portal"]
+    direction LR
+    POR["Portal<br/>web page on EKS"]
+  end
+  here -->|"foundation"| fraud
+  here -->|"foundation"| portal
+
+  classDef mine fill:#d5ecea,stroke:#0d7a73,stroke-width:3px,color:#16232a
+  classDef built fill:#ffffff,stroke:#0d7a73,color:#16232a
+  classDef planned fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
+  classDef person fill:#f1efe8,stroke:#5f5e5a,color:#2c2c2a
+  class NET,ACC,CI mine
+  class K,SC,DEC,POR built
+```
+
+### How it works
+
+1. **The network** is private: the applications have no route to the internet and reach AWS services through VPC endpoints.
+2. **Pipelines sign in with short-lived credentials** (OIDC), and each team can change only its own resources.
+3. **One shared pipeline** checks every change, asks for approval, deploys, and stops before it removes anything.
+4. **Expensive parts are created for a demo and deleted after**, always with a pipeline button.
+
+**Proven on AWS:** on this foundation the fraud team scored 1,000 payments end to end (922 approved, 43 to review, 35 blocked), and the portal team showed them from a private EKS cluster. About $1 a month when idle.
+
 ## What this repository owns
 
 | Part | Contents | How it is applied |
 |---|---|---|
 | `bootstrap/` | GitLab OIDC provider, a deploy role and a CloudFormation execution role per repository, and the permissions boundary every project role must carry | By an administrator, once and on change, with a reviewed change set |
-| `ci/` | Shared pipeline templates (plan, safety check, approvals, destroy), versioned with tags such as `ci-v1` and included by every repository | Git tag |
+| `ci/` | Shared pipeline templates (plan, safety check, approvals, destroy), versioned with tags (now `ci-v2`) and included by every repository | Git tag |
 | `products/network/` | VPC, public and private subnets in two Availability Zones, route tables, internet gateway (public subnets only), S3 and DynamoDB gateway endpoints, optional interface endpoints. No NAT gateway | GitLab pipeline |
 
 ## Ownership rule
@@ -20,8 +60,8 @@ A resource belongs to **the team that uses it**. It moves here, to the shared fo
 
 | Repository | Owns (in its own `infra/` folder) | Uses from this repository |
 |---|---|---|
-| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Its KMS key, MSK, DynamoDB tables, S3, Glue and Athena, the scoring and investigation-agent Lambdas, ECR repositories, roles, alarms | Network, its pipeline roles, the permissions boundary, CI templates |
-| [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | Its KMS key, the EKS cluster and node group, its ECR repository, the portal pod role (read-only on fraud data), alarms | Network, its pipeline roles, the permissions boundary, CI templates |
+| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Its KMS key, MSK, DynamoDB tables, S3, Glue and Athena, the scoring and simulator Lambdas, ECR repository, roles, dashboard (later the investigation agent) | Network, its pipeline roles, the permissions boundary, CI templates |
+| [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | The EKS cluster and node group, its ECR repository, the portal pod role (read-only on fraud data) | Network, its pipeline roles, the permissions boundary, CI templates |
 
 Every repository's pipeline signs in with its own OIDC role, may only change its own stacks, and may only create IAM roles that carry the permissions boundary. Names and IDs are shared through SSM Parameter Store (`/pfp/<env>/<product>/...`), never hard-coded.
 
@@ -32,8 +72,9 @@ cloudformation-infra/
 ├── bootstrap/
 │   ├── gitlab-oidc.yaml        OIDC provider, infra pipeline roles, permissions boundary
 │   ├── app-pipeline-roles.yaml reusable pipeline roles for one application team (pfp-bootstrap-<app>)
+│   ├── app-eks-roles.yaml      EKS roles and Kubernetes access limits for the portal
 │   └── README.md               how an administrator applies and updates the bootstrap stacks
-├── ci/                         shared pipeline templates (ci-v1)
+├── ci/                         shared pipeline templates (ci-v2)
 ├── products/
 │   └── network/
 │       ├── template.yaml       the CloudFormation template

@@ -8,9 +8,10 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 |---|---|
 | AWS region | `us-east-1` |
 | Environments | dev, preprod, prod, created and deleted on demand |
-| Running now | `pfp-bootstrap-gitlab-oidc` (with the permissions boundary), `pfp-bootstrap-fraud` (fraud pipeline roles), `pfp-bootstrap-budget` ($20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`, `pfp-dev-fraud-data`; `fraud-streaming` (MSK) and `fraud-processing` (Lambdas) only during a demo |
-| Monthly cost now | About $1 (the fraud KMS key); a demo session about $1 per hour (MSK $0.75 + trigger poller $0.19); no NAT gateway, no EC2, no EKS yet |
-| Progress | Foundation done (Steps 1–13); the fraud team deployed `fraud-base` (14) proved Kafka on demand (15), shipped the scoring code and image (16) and ran the MVP live: 1,000 payments scored end to end, then destroyed (17). Next: the portal on EKS (18) ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Always on | Bootstrap stacks (OIDC, permissions boundary, fraud and portal pipeline roles, $20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`, `pfp-dev-fraud-data`, `pfp-dev-portal-base` |
+| On demand | `fraud-streaming` (Kafka), `fraud-processing` (Lambdas), interface endpoints and `portal-eks` (EKS): only during a demo |
+| Cost | About $1 a month when idle (the fraud KMS key). During a demo, per hour: Kafka and its trigger about $1, EKS with the endpoints about $0.28. No NAT gateway |
+| Progress | Steps 1–18 done: the fraud system scored 1,000 payments end to end, and the portal showed them from EKS. Next: the fraud investigation agent (19) ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
@@ -24,18 +25,17 @@ This repository is the **platform repository**: guardrails and the shared founda
 flowchart TB
   subgraph platform["cloudformation-infra: platform team"]
     BOOT["Bootstrap<br/>OIDC, pipeline roles,<br/>permissions boundary"]
-    CIT["CI templates ci-v1<br/>used by all 3 repos"]
+    CIT["CI templates ci-v2<br/>used by all 3 repos"]
     NET["Network<br/>VPC, subnets, endpoints"]
   end
   subgraph fraud["payment-fraud-platform: fraud team"]
     FK["KMS key"]
     MSK["MSK (Kafka)"]
     FD["DynamoDB, S3, Athena"]
-    FL["Scoring + agent Lambdas"]
-    FE["ECR, roles, alarms"]
+    FL["Scoring + simulator Lambdas"]
+    FE["ECR, roles, dashboard"]
   end
   subgraph portal["risk-analytics-portal: portal team"]
-    PK["KMS key"]
     EKS["EKS + node group"]
     PE["ECR repository"]
     PR["Pod role:<br/>reads fraud data"]
@@ -48,14 +48,14 @@ flowchart TB
   classDef portalc fill:#faece7,stroke:#993c1d,color:#4a1b0c
   class BOOT,CIT,NET shared
   class FK,MSK,FD,FL,FE fraudc
-  class PK,EKS,PE,PR portalc
+  class EKS,PE,PR portalc
 ```
 
 | Repository | Owns | Shared from this repository |
 |---|---|---|
 | `cloudformation-infra` | Bootstrap (OIDC, pipeline roles, permissions boundary), CI templates, network | — |
-| `payment-fraud-platform` | `infra/`: KMS key, MSK, DynamoDB, S3, Glue, Athena, scoring and agent Lambdas, ECR, roles, alarms; plus the backend code | Network, its pipeline roles, the boundary, CI templates |
-| `risk-analytics-portal` | `infra/`: KMS key, EKS cluster and node group, ECR, pod role (read-only on fraud data); plus the portal code and Helm chart | Network, its pipeline roles, the boundary, CI templates |
+| `payment-fraud-platform` | `infra/`: KMS key, MSK, DynamoDB, S3, Glue, Athena, scoring and simulator Lambdas, ECR, roles, dashboard (later the investigation agent); plus the backend code | Network, its pipeline roles, the boundary, CI templates |
+| `risk-analytics-portal` | `infra/`: EKS cluster and node group, ECR, pod role (read-only on fraud data); plus the portal code and Helm chart | Network, its pipeline roles, the boundary, CI templates |
 
 Each pipeline signs in with its own OIDC role, changes only its own stacks, and can only create IAM roles that carry the permissions boundary. Names and IDs are shared through SSM Parameter Store.
 
@@ -129,19 +129,19 @@ flowchart TB
   end
   OIDC --> IJ["cloudformation-infra pipeline<br/>main only"]
   OIDC --> FJ["payment-fraud-platform pipeline<br/>main only"]
-  OIDC -.-> PJ["risk-analytics-portal pipeline<br/>Step 18"]
+  OIDC --> PJ["risk-analytics-portal pipeline<br/>main only"]
   IJ --> ID["infra deploy role<br/>shared stacks, no IAM"] --> IE["infra execution role"] --> IR["network"]
-  FJ --> FD["fraud deploy role<br/>pfp-*-fraud-* stacks, no IAM"] --> FE["fraud execution role"] --> FR["fraud resources<br/>+ roles with boundary<br/>fraud-base deployed"]
-  PJ -.-> PD["portal deploy role"] -.-> PE["portal execution role"] -.-> PR["portal resources<br/>+ roles with boundary"]
+  FJ --> FD["fraud deploy role<br/>pfp-*-fraud-* stacks, no IAM"] --> FE["fraud execution role"] --> FR["fraud resources<br/>+ roles with boundary"]
+  PJ --> PD["portal deploy role<br/>pfp-*-portal-* stacks, no IAM"] --> PE["portal execution role"] --> PR["portal resources<br/>+ roles with boundary"]
   BND -. "caps" .-> FR
   BND -. "caps" .-> PR
 
   classDef shared fill:#d5ecea,stroke:#0d7a73,color:#16232a
   classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
-  classDef later fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
+  classDef portalc fill:#faece7,stroke:#993c1d,color:#4a1b0c
   class OIDC,BND,IJ,ID,IE,IR shared
   class FJ,FD,FE,FR fraudc
-  class PJ,PD,PE,PR later
+  class PJ,PD,PE,PR portalc
 ```
 
 | Rule | Why |
@@ -216,9 +216,10 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 12 | Interface VPC endpoints (13), off by default; tested live | Done |
 | 12b | Shared CI templates in `ci/` (`ci-v1`, now `ci-v2`), 6 short lines per product | Done |
 | 12c | Common tags set by the pipeline, templates keep only Name tags | Later (after the MVP) |
-| 13 | Permissions boundary and reusable per-application pipeline roles (fraud deployed) | Done |
+| 13 | Permissions boundary and reusable per-application pipeline roles (fraud and portal deployed) | Done |
 | 14 | `fraud-base`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role | Done |
 | 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand; $20 account budget alert | Done (proven, then destroyed) |
 | 16 | Backend code: simulator, fraud rules, scoring Lambda image (built by the pipeline, scan clean) | Done |
 | 17 | `fraud-data` + `fraud-processing`; live demo of 1,000 payments (MVP) | Done (2026-12-11) |
-| 18 | `risk-analytics-portal/infra/`: KMS, EKS, ECR, pod role; portal running | Next |
+| 18 | `risk-analytics-portal`: pod role, Streamlit page, EKS on demand, Helm chart | Done (2026-12-13) |
+| 19 | Fraud investigation agent in `payment-fraud-platform` | Next |
