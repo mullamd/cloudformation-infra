@@ -8,10 +8,10 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 |---|---|
 | AWS region | `us-east-1` |
 | Environments | dev, preprod, prod, created and deleted on demand |
-| Always on | Bootstrap stacks (OIDC, permissions boundary, fraud and portal pipeline roles, $20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`, `pfp-dev-fraud-data`, `pfp-dev-portal-base` |
+| Always on | Bootstrap stacks (OIDC, permissions boundary, fraud and portal pipeline roles, $20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`, `pfp-dev-fraud-data`, `pfp-dev-fraud-agent`, `pfp-dev-portal-base` |
 | On demand | `fraud-streaming` (Kafka), `fraud-processing` (Lambdas), interface endpoints and `portal-eks` (EKS): only during a demo |
-| Cost | About $1 a month when idle (the fraud KMS key). During a demo, per hour: Kafka and its trigger about $1, EKS with the endpoints about $0.28. No NAT gateway |
-| Progress | Steps 1–18 done: the fraud system scored 1,000 payments end to end, and the portal showed them from EKS. Next: the fraud investigation agent (19) ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Cost | About $1 a month when idle (the fraud KMS key). During a demo, per hour: Kafka and its trigger about $1, EKS with the endpoints about $0.28. The AI agent: about 1 cent per payment it investigates. No NAT gateway |
+| Progress | Steps 1–19 done: the fraud system scored 1,000 payments end to end, the portal showed them from EKS, and the AI agent investigates the risky ones ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
 
 ---
 
@@ -33,6 +33,7 @@ flowchart TB
     MSK["MSK (Kafka)"]
     FD["DynamoDB, S3, Athena"]
     FL["Scoring + simulator Lambdas"]
+    FA["AI investigation agent"]
     FE["ECR, roles, dashboard"]
   end
   subgraph portal["risk-analytics-portal: portal team"]
@@ -47,14 +48,14 @@ flowchart TB
   classDef fraudc fill:#eeedfe,stroke:#534ab7,color:#26215c
   classDef portalc fill:#faece7,stroke:#993c1d,color:#4a1b0c
   class BOOT,CIT,NET shared
-  class FK,MSK,FD,FL,FE fraudc
+  class FK,MSK,FD,FL,FA,FE fraudc
   class EKS,PE,PR portalc
 ```
 
 | Repository | Owns | Shared from this repository |
 |---|---|---|
 | `cloudformation-infra` | Bootstrap (OIDC, pipeline roles, permissions boundary), CI templates, network | — |
-| `payment-fraud-platform` | `infra/`: KMS key, MSK, DynamoDB, S3, Glue, Athena, scoring and simulator Lambdas, ECR, roles, dashboard (later the investigation agent); plus the backend code | Network, its pipeline roles, the boundary, CI templates |
+| `payment-fraud-platform` | `infra/`: KMS key, MSK, DynamoDB, S3, Glue, Athena, scoring, simulator and investigation agent Lambdas, ECR, roles, dashboard; plus the backend code | Network, its pipeline roles, the boundary, CI templates |
 | `risk-analytics-portal` | `infra/`: EKS cluster and node group, ECR, pod role (read-only on fraud data); plus the portal code and Helm chart | Network, its pipeline roles, the boundary, CI templates |
 
 Each pipeline signs in with its own OIDC role, changes only its own stacks, and can only create IAM roles that carry the permissions boundary. Names and IDs are shared through SSM Parameter Store.
@@ -222,4 +223,4 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 16 | Backend code: simulator, fraud rules, scoring Lambda image (built by the pipeline, scan clean) | Done |
 | 17 | `fraud-data` + `fraud-processing`; live demo of 1,000 payments (MVP) | Done (2026-12-11) |
 | 18 | `risk-analytics-portal`: pod role, Streamlit page, EKS on demand, Helm chart | Done (2026-12-13) |
-| 19 | Fraud investigation agent in `payment-fraud-platform` | Next |
+| 19 | Fraud investigation agent in `payment-fraud-platform` (Claude on Bedrock), reports in the portal | Done (2026-12-14) |

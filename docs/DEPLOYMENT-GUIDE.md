@@ -33,7 +33,7 @@ How this repository goes from CloudFormation code to real AWS resources. One ste
 | 16 | Backend code: fraud rules, simulator, scoring Lambda handler (27 tests); scoring image built, smoke-tested and pushed to ECR by the pipeline; OS updates took the scan from 55 findings to 0 | ✅ Done |
 | 17 | `fraud-data` (DynamoDB, S3, Athena) and `fraud-processing` (scoring Lambda with its Kafka trigger, simulator Lambda, dashboard); live demo: 1,000 payments scored end to end (**MVP**) | ✅ Done (demo 2026-12-11, then destroyed) |
 | 18 | `risk-analytics-portal`: pod role and ECR (`portal-base`), Streamlit page and image, EKS cluster on demand (`portal-eks`), Helm chart; laptop GitLab runner | ✅ Done (proven 2026-12-13, then destroyed) |
-| 19 | Fraud Investigation Agent: an AI agent that explains REVIEW and BLOCK payments | ⏳ Next |
+| 19 | Fraud Investigation Agent: an AI agent (Claude on Amazon Bedrock) that investigates REVIEW and BLOCK payments; Lambda with a narrow role; reports in the portal | ✅ Done (2026-12-14) |
 
 The earlier plan of a central `platform` product (and central `data`, `streaming`, `containers`, `observability` products) was replaced on 2026-11-29 by app-owned infrastructure: see [Ownership model](#ownership-model-platform-team-and-app-teams).
 
@@ -1068,9 +1068,9 @@ Checks before merging:
 | Scoring Lambda | DynamoDB, S3 | Gateway (free) |
 | | SSM Parameter Store, Secrets Manager | `ssm`, `secretsmanager` |
 | MSK → Lambda trigger (event source mapping runs in the VPC) | Lambda, STS | `lambda`, `sts` |
-| Fraud Investigation Agent | Bedrock, Athena, DynamoDB, SNS | None: it runs **outside the VPC** (design decision), protected by its read-only IAM role |
+| Fraud Investigation Agent | Bedrock, DynamoDB | None: it runs **outside the VPC** (design decision), protected by its narrow IAM role |
 | EKS worker nodes (private subnets, design decision) | Pull images, join the cluster, logs | `ecr.api`, `ecr.dkr`, `ec2`, `eks`, `eks-auth`, `sts`, `logs` + S3 gateway (image layers are stored in S3) |
-| Risk analytics portal (on EKS) | Athena, Glue catalog, Bedrock | `athena`, `glue`, `bedrock-runtime` |
+| Risk analytics portal (on EKS) | DynamoDB (Athena, Glue and Bedrock planned) | Gateway (free); `athena`, `glue`, `bedrock-runtime` for the planned features |
 | Aurora, MSK brokers | Nothing outside the VPC | None |
 
 **What no longer works without internet, and the replacement:**
@@ -2311,6 +2311,128 @@ The simulator answers the question you ask. CloudTrail shows the question AWS re
 
 ---
 
+## Step 19: the fraud investigation agent
+
+### What
+An AI agent investigates REVIEW and BLOCK payments and writes a short report for a person. Think of three people:
+
+| Who | In the project | Job |
+|---|---|---|
+| **The guard** | Scoring Lambda, 5 rules | Checks every payment in milliseconds and raises an alarm. Can't explain more than which rule fired |
+| **The detective** | The agent: a Lambda and Claude on Amazon Bedrock | Looks at one alarm, collects facts, writes a report |
+| **The screen** | The portal | Shows the report. **A person decides** |
+
+```mermaid
+flowchart LR
+  JOB["Pipeline job<br/>investigate:dev"] --> L["Agent Lambda"]
+  L -->|"1. here is the case"| C["Claude<br/>Amazon Bedrock"]
+  C -->|"2. look this up"| L
+  L -->|"3. reads this case only"| D[("DynamoDB")]
+  C -->|"4. report"| CHK{"Checked<br/>in code"}
+  CHK -->|"5. saved on the payment"| D
+  D --> P["Portal<br/>a person decides"]
+```
+
+| Part | Where | What it is |
+|---|---|---|
+| **19a** code | fraud repo, `src/pfp/agent.py`, `services/agent/` | The loop, four read-only lookups, the report check, tests |
+| **19b** `fraud-agent` stack | fraud repo, `infra/products/fraud-agent/` | Lambda, its role, a log group; jobs `deploy:fraud-agent:dev` and `investigate:dev` |
+| **19c** portal | portal repo, `app/` | The section **AI investigation reports** |
+
+### Why
+| Decision | Reason |
+|---|---|
+| **An agent, not one question to an AI** | Each case needs different facts. Claude decides what to look up next, inside fixed limits |
+| **Rules decide, AI explains** | The rules are fast, cheap and repeatable. The AI is slower and can be wrong, so it never changes a decision |
+| **Only REVIEW and BLOCK** | 78 of 1,000 payments. The other 922 need no report, which saves money |
+| **Amazon Bedrock** | Claude is called with an IAM role: no API key to store. Calls are in the same AWS account, with the same permissions and logs |
+| **Outside the VPC** | It calls only AWS services, so it needs no paid endpoints and works while Kafka and EKS are off |
+| **Started by a person** | Nothing runs, and nothing costs, until someone clicks |
+
+### How
+**The loop.** The code gives Claude the case and a list of tools. Claude asks for one; the code runs it and returns the result; this repeats until Claude hands in a report. Claude never touches the database itself.
+
+| Tool | Answers |
+|---|---|
+| `get_case` | What was flagged, and which rules fired? |
+| `get_customer_profile` | What was normal for this customer **at that moment**? |
+| `get_recent_activity` | What happened before? |
+| `get_later_activity` | What happened in the next 24 hours? |
+
+**What keeps it safe:**
+
+| Risk | Protection |
+|---|---|
+| Text hidden in a merchant name gives Claude orders (*prompt injection*) | The tools take **no ID**, so Claude can only see this one case. The prompt says such text is data. The role can't do harm even if Claude were tricked |
+| It changes a decision | The role may update only `investigation` and `investigation_status` on an item (`dynamodb:Attributes` condition) |
+| It invents evidence | Code refuses a finding whose source wasn't really looked up |
+| It never stops | At most 8 lookups, 10 model calls and 60,000 tokens per payment |
+| It costs too much | At most 10 payments per run, one run at a time |
+| A report becomes a link or code on the page | The portal escapes every value |
+
+**Run it:**
+
+1. ▶ `deploy:fraud-agent:dev`: once, and after the agent's code changes.
+2. ▶ `investigate:dev`: the 3 riskiest waiting payments (`CASE_LIMIT` changes the number).
+3. Open the portal: **AI investigation reports**.
+
+### Result (dev, 2026-12-14)
+| Check | Result |
+|---|---|
+| Reports | 7 investigated, 7 completed, all `LIKELY_FRAUD` with high confidence; 71 payments still wait |
+| Cost | About 1 cent per payment (4,576 tokens in, 1,188 out for one of them) |
+| Decisions | Unchanged: 922 / 43 / 35 |
+| Reports compared with the data | Main facts right; a few small slips, such as 6 payments where there were 7 |
+
+![AI investigation report for a $4.49 payment: likely fraud, with evidence and suggested next steps](images/ai-report-review.png)
+
+### Two mistakes we found by checking the reports
+Every test passed. The mistakes showed up only when we compared the reports with the data.
+
+| | The $4.49 payment | The wrong average |
+|---|---|---|
+| **What we saw** | The agent said "likely legitimate" | A report said a payment was 47 times an average of $90.62. The numbers didn't fit |
+| **Why** | It was the first of 7 tiny payments: a thief testing a stolen card. The agent could only look **backwards**, and nothing had happened yet | The profile was **today's**, with later payments in it. The rule had used the average of that moment |
+| **What didn't help** | | Clearer wording in the prompt and in the field names |
+| **Fix** | A new lookup: the 24 hours after the payment | Rebuild the profile as it was, by replaying the earlier payments |
+| **Proof** | "Likely fraud" 3 times out of 3 | The rebuilt averages match the rule's numbers in 11 of 11 cases |
+
+**Lesson:** give the AI the right data before you change its instructions.
+
+### Advantages
+| Advantage | Detail |
+|---|---|
+| Saves an analyst's time | The facts are already collected, with their source |
+| Safe by design | Permissions limit the agent, not only the prompt |
+| Cheap | About $0 when idle, about 1 cent per report |
+| Easy to change | The model is one parameter |
+
+### Other options
+| Option | Why not (here) |
+|---|---|
+| Amazon Bedrock Agents (managed) | Less code, but less control over the loop and the checks. Writing the loop shows how an agent works |
+| A framework such as LangChain | Useful with many tools or providers; here the loop is short |
+| One prompt with all the data | Simpler and a good first choice when every case needs the same facts |
+| Start from the table's stream | Right for production; a button keeps the cost under control in a demo |
+| A larger model | Better at hard cases, several times the price. Change one parameter and compare |
+| Let the AI decide | Not for money and customers: it can be wrong, and the bank must be able to explain a decision |
+
+### Common problems
+| Problem | Cause | Fix |
+|---|---|---|
+| `403 ... not available for this account` | The account has no access to that Claude model | Check which models the account can use; we chose Claude Haiku 4.5 |
+| `AccessDenied` although the role allows the model | A `us.` inference profile can send the request to other US regions. The role needs the **profile** and the **model in every region** | Allow both, the model only through that profile |
+| `investigate:dev` checked other payments | `PAYMENT_ID` didn't reach the job, so it took the riskiest ones | Read the first log line, `Asking the agent: ...`, before trusting the result |
+| A finished report isn't redone | On purpose: a report a person has read must not change | |
+
+### Not done yet
+All 78 flagged payments are injected fraud, so we know the agent recognizes fraud but **not yet how often it accuses an innocent customer**. Before real use it needs a test set with normal payments, and analyst feedback. Also planned: starting automatically and Bedrock Guardrails.
+
+### Interview answer
+> "Rules score every payment in real time. For the ones they flag, I built an AI agent with Claude on Amazon Bedrock. It decides which facts to look up, using four read-only tools tied to that one case, and writes a structured report with a source for every finding. Code checks the report before it's saved. Its IAM role can write only the report, so it can't change a decision, and a person always decides. It costs about a cent per case. When I compared reports with the data, I found it had missed a card-testing attack because it could only look back in time, so I added a lookup for what happened next."
+
+---
+
 ## Concepts
 
 ### What the bootstrap is
@@ -2409,7 +2531,7 @@ In larger organisations the same job is done by a landing zone (AWS Control Towe
 | MSK (Kafka) | Simulator and scoring Lambda | Fraud |
 | DynamoDB, S3, Glue, Athena, scoring and agent Lambdas | Fraud team writes; the portal reads | Fraud |
 | EKS cluster and node group | Only the portal runs on Kubernetes | Portal |
-| Portal KMS key, ECR repository, pod role | Portal | Portal |
+| Portal ECR repository, pod role | Portal | Portal |
 
 **Why.**
 
@@ -2855,3 +2977,30 @@ The repository already follows the catalog idea: `products/<name>/template.yaml`
 
 **Q66. Why does your pipeline fail when you turn the endpoints off?**
 > On purpose. The deploy job reads the change set and stops if it would remove or replace anything. To continue, someone starts a new pipeline with an explicit variable, so the decision is recorded. A failed job is cheaper than a deleted resource nobody meant to delete.
+
+**Q67. What is an AI agent, and how is it different from a chatbot?**
+> A chatbot answers from one prompt. An agent works in a loop: the model chooses a tool, my code runs it and returns the result, and the model decides what to do next until it's finished. Mine investigates a flagged payment with four read-only lookups and ends by handing in a report.
+
+**Q68. Why don't you let the AI approve or block payments?**
+> Rules are fast, cheap, repeatable and easy to explain, so they decide in real time. A language model is slower, costs money per call and can be wrong. It's good at collecting facts and explaining them, so it helps the analyst, and a person makes the final decision.
+
+**Q69. How do you protect the agent from prompt injection?**
+> I assume the model can be tricked, so the limits are outside the prompt. The tools take no card or payment ID, so it can only read the one case. The IAM role can write only the report fields. The report is checked in code, and the portal escapes everything it shows. The prompt also says that payment text is data, but that's the weakest layer.
+
+**Q70. How do you stop an agent from making things up?**
+> Every finding must name the lookup it came from, and code refuses a report that names one that never ran. That proves the source, not that the sentence is right, so I also compared reports with the data. I found small slips, such as a wrong count, which is one reason a person decides.
+
+**Q71. Tell me about a time your AI gave a wrong answer.**
+> A $4.49 payment was judged likely legitimate. It was really the first of seven tiny payments, a thief testing a stolen card. The agent could only look back in time, and nothing had happened yet. I added a lookup for the next 24 hours, and it was right three times out of three. The model wasn't the problem; the data I gave it was.
+
+**Q72. You changed the prompt and it still made the mistake. What then?**
+> A report mixed two averages. I tried clearer wording and clearer field names, and it didn't help. The real cause was that the profile included later payments. I rebuilt it as it was at the time of the payment, and the numbers matched the rule's in all 11 cases. Now I check the data before I change the prompt.
+
+**Q73. How do you control the cost of an AI feature?**
+> Only flagged payments are investigated, about 8 percent. Each one has limits on lookups, model calls and tokens, each run has a maximum number of payments, and a person starts it. I chose a small model and save the token counts with every report. It's about one cent per case.
+
+**Q74. How does your Lambda call Claude without an API key?**
+> Through Amazon Bedrock with its IAM role. The role allows one model through one inference profile. The profile can route a request to several US regions, so the policy needs both the profile and the model in those regions, with a condition that the model may only be called through that profile.
+
+**Q75. How would you test this agent before real use?**
+> With a fixed set of cases where I know the answer, including normal payments that were flagged by mistake. I'd measure how often it misses fraud and how often it accuses an innocent customer, and run the set again after every change to the prompt, tools or model. So far it has only seen injected fraud, so I don't claim an accuracy number.
