@@ -18,7 +18,7 @@ flowchart BT
   end
   subgraph fraud["payment-fraud-platform"]
     direction LR
-    K["Kafka"] --> SC["Fraud scoring<br/>Lambda, 5 rules"] --> DEC[("Decisions")]
+    K["Kafka"] --> SC["Fraud scoring<br/>Lambda, 5 rules"] --> DEC[("Decisions")] --> AG["AI agent<br/>writes reports"]
   end
   subgraph portal["risk-analytics-portal"]
     direction LR
@@ -29,10 +29,9 @@ flowchart BT
 
   classDef mine fill:#d5ecea,stroke:#0d7a73,stroke-width:3px,color:#16232a
   classDef built fill:#ffffff,stroke:#0d7a73,color:#16232a
-  classDef planned fill:#ffffff,stroke:#8a9aa1,stroke-dasharray:5 4,color:#4a5d66
   classDef person fill:#f1efe8,stroke:#5f5e5a,color:#2c2c2a
   class NET,ACC,CI mine
-  class K,SC,DEC,POR built
+  class K,SC,DEC,AG,POR built
 ```
 
 ### How it works
@@ -42,7 +41,7 @@ flowchart BT
 3. **One shared pipeline** checks every change, asks for approval, deploys, and stops before it removes anything.
 4. **Expensive parts are created for a demo and deleted after**, always with a pipeline button.
 
-**Proven on AWS:** on this foundation the fraud team scored 1,000 payments end to end (922 approved, 43 to review, 35 blocked), and the portal team showed them from a private EKS cluster. About $1 a month when idle.
+**Proven on AWS:** on this foundation the fraud team scored 1,000 payments end to end (922 approved, 43 to review, 35 blocked), and the portal team showed them from a private EKS cluster. An AI agent then investigated the first risky payments for about 1 cent each. About $1 a month when idle.
 
 ## What this repository owns
 
@@ -60,7 +59,7 @@ A resource belongs to **the team that uses it**. It moves here, to the shared fo
 
 | Repository | Owns (in its own `infra/` folder) | Uses from this repository |
 |---|---|---|
-| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Its KMS key, MSK, DynamoDB tables, S3, Glue and Athena, the scoring and simulator Lambdas, ECR repository, roles, dashboard (later the investigation agent) | Network, its pipeline roles, the permissions boundary, CI templates |
+| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Its KMS key, MSK, DynamoDB tables, S3, Glue and Athena, the scoring and simulator Lambdas, the AI investigation agent, ECR repository, roles, dashboard | Network, its pipeline roles, the permissions boundary, CI templates |
 | [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | The EKS cluster and node group, its ECR repository, the portal pod role (read-only on fraud data) | Network, its pipeline roles, the permissions boundary, CI templates |
 
 Every repository's pipeline signs in with its own OIDC role, may only change its own stacks, and may only create IAM roles that carry the permissions boundary. Names and IDs are shared through SSM Parameter Store (`/pfp/<env>/<product>/...`), never hard-coded.
