@@ -152,7 +152,7 @@ flowchart TB
 | No pipeline can change its own permissions | Deploy roles have no IAM rights; only an administrator applies the bootstrap stacks |
 | Application roles always carry the permissions boundary | Execution roles may create roles only with the boundary attached, and removing it is denied |
 | Each team touches only its own resources | Names (`pfp-<env>-<app>-*`) and tags (`App=<app>`) scope every permission |
-| Unused permissions are removed | NAT permissions were removed with the NAT option (Step 11) |
+| Unused permissions are removed | NAT permissions were removed with the NAT option |
 
 ---
 
@@ -197,7 +197,6 @@ The stack publishes five SSM parameters under `/pfp/<env>/network/` (VPC ID, VPC
 | dev | `10.10.0.0/16` | Automatic on merge to main | Manual + `CONFIRM_DESTROY=pfp-dev-network` | Running |
 | preprod | `10.30.0.0/16` | Manual approval, after dev | One click (Stop) | Not running |
 | prod | `10.40.0.0/16` | Manual approval, after preprod; termination protection turned on | Manual + `CONFIRM_DESTROY=pfp-prod-network`, then unlock | Not running |
-| ~~sit~~ | `10.20.0.0/16` | Removed in Step 8 | Deleted through the pipeline | Retired |
 
 Protection layers for prod: manual approval, preprod must succeed first, typed confirmation to delete, and AWS termination protection that also blocks deletes from the console or CLI.
 
@@ -216,7 +215,6 @@ Protection layers for prod: manual approval, preprod must succeed first, typed c
 | 11 | Bootstrap update (security groups, termination protection, NAT permissions removed); prod locked after deploy | Done |
 | 12 | Interface VPC endpoints (13), off by default; tested live | Done |
 | 12b | Shared CI templates in `ci/` (`ci-v1`, now `ci-v2`), 6 short lines per product | Done |
-| 12c | Common tags set by the pipeline, templates keep only Name tags | Later (after the MVP) |
 | 13 | Permissions boundary and reusable per-application pipeline roles (fraud and portal deployed) | Done |
 | 14 | `fraud-base`: KMS key, ECR, security groups, scoring role; deployed by the fraud team's own role | Done |
 | 15 | `fraud-streaming`: MSK Serverless (Kafka), on demand; $20 account budget alert | Done (proven, then destroyed) |
