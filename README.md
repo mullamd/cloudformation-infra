@@ -6,7 +6,7 @@ The **platform repository** of the payment fraud project: guardrails and the sha
 
 ## The project in one picture
 
-![Architecture: payments go through Kafka to the scoring Lambda, decisions are saved in DynamoDB and S3, an AI agent explains the risky ones, and an analyst reads them in the portal. The foundation below builds and protects everything](docs/images/architecture.png)
+![Architecture: payments go through Kafka to the scoring Lambda, decisions are saved in DynamoDB and S3, an AI agent explains the risky ones, and an analyst reads them in the portal. The foundation below builds and protects everything](docs/architecture/architecture.png)
 
 Follow the numbers, from a payment to a decision:
 
@@ -70,7 +70,7 @@ cloudformation-infra/
 │   ├── dev/network.json        parameter values per environment (the only place values live)
 │   ├── preprod/network.json
 │   └── prod/network.json
-├── docs/                       overview, index, pictures
+├── docs/                       overview, index, architecture picture
 ├── .gitlab-ci.yml
 └── README.md
 ```
