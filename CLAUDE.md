@@ -30,5 +30,5 @@ Ownership rule: a resource belongs to the team that uses it; it comes here only 
 
 - List the exact files to create or change and wait for approval before editing.
 - One purpose per merge request.
-- Document each step in `docs/DEPLOYMENT-GUIDE.md` as What, Why, How, Advantages, Other options, Common problems, Interview answer.
+- When a change affects the diagrams or tables, update `docs/OVERVIEW.md` and `README.md` in the same merge request.
 - Validate before committing: yamllint (strict), cfn-lint with each environment's parameter file, and a predicted resource diff.

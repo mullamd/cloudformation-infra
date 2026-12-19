@@ -2,7 +2,7 @@
 
 The **platform repository** of the payment fraud project: guardrails and the shared foundation that every application builds on, managed with AWS CloudFormation and GitLab CI/CD.
 
-**[Infrastructure overview (diagrams)](docs/OVERVIEW.md)** · **[All documents](docs/README.md)** · [Deployment guide](docs/DEPLOYMENT-GUIDE.md)
+**[Infrastructure overview (diagrams)](docs/OVERVIEW.md)** · **[All documents](docs/README.md)**
 
 ## The project in one picture
 
@@ -70,7 +70,7 @@ cloudformation-infra/
 │   ├── dev/network.json        parameter values per environment (the only place values live)
 │   ├── preprod/network.json
 │   └── prod/network.json
-├── docs/                       overview, deployment guide, index
+├── docs/                       overview, index, pictures
 ├── .gitlab-ci.yml
 └── README.md
 ```
