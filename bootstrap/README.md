@@ -12,8 +12,8 @@ The stacks that give each GitLab pipeline its way into AWS. They are **never dep
 | Application | Stack | Parameters |
 |---|---|---|
 | Fraud backend | `pfp-bootstrap-fraud` | `AppName=fraud`, `GitLabProjectPath=cloud-engineering-lab1/payment-fraud-platform`, `EnableMsk=true`, `EnableLambdaData=true` |
-| Portal | `pfp-bootstrap-portal` (Step 18a) | `AppName=portal`, `GitLabProjectPath=cloud-engineering-lab1/risk-analytics-portal` |
-| Portal EKS | `pfp-bootstrap-portal-eks` (Step 18a, after `pfp-bootstrap-portal`) | `AppName=portal`, `ClusterViewerArn=<your IAM ARN>` (given when applied, never committed) |
+| Portal | `pfp-bootstrap-portal` | `AppName=portal`, `GitLabProjectPath=cloud-engineering-lab1/risk-analytics-portal` |
+| Portal EKS | `pfp-bootstrap-portal-eks` (after `pfp-bootstrap-portal`) | `AppName=portal`, `ClusterViewerArn=<your IAM ARN>` (given when applied, never committed) |
 
 ## First deployment of an application's roles
 
