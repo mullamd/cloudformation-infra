@@ -1,6 +1,6 @@
 # Infrastructure Overview
 
-How the AWS foundation of the payment fraud platform is built, deployed and protected, in diagrams. Details for every step are in the [deployment guide](DEPLOYMENT-GUIDE.md); every document is listed in the [docs index](README.md).
+How the AWS foundation of the payment fraud platform is built, deployed and protected, in diagrams. Every document is listed in the [docs index](README.md).
 
 Whole project (fraud detection flow, all three repositories): [project overview](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform/-/blob/main/docs/OVERVIEW.md).
 
@@ -11,7 +11,7 @@ Whole project (fraud detection flow, all three repositories): [project overview]
 | Always on | Bootstrap stacks (OIDC, permissions boundary, fraud and portal pipeline roles, $20 cost alert), `pfp-dev-network`, `pfp-dev-fraud-base`, `pfp-dev-fraud-data`, `pfp-dev-fraud-agent`, `pfp-dev-portal-base` |
 | On demand | `fraud-streaming` (Kafka), `fraud-processing` (Lambdas), interface endpoints and `portal-eks` (EKS): only during a demo |
 | Cost | About $1 a month when idle (the fraud KMS key). During a demo, per hour: Kafka and its trigger about $1, EKS with the endpoints about $0.28. The AI agent: about 1 cent per payment it investigates. No NAT gateway |
-| Progress | Steps 1–19 done: the fraud system scored 1,000 payments end to end, the portal showed them from EKS, and the AI agent investigates the risky ones ([progress table](DEPLOYMENT-GUIDE.md#progress)) |
+| Progress | Steps 1–19 done: the fraud system scored 1,000 payments end to end, the portal showed them from EKS, and the AI agent investigates the risky ones |
 
 ---
 
