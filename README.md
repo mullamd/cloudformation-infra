@@ -6,35 +6,23 @@ The **platform repository** of the payment fraud project: guardrails and the sha
 
 ## The project in one picture
 
-Think of a building: this repository is the ground, the keys and the safety rules. The two application teams build on top of it.
+![Architecture: payments go through Kafka to the scoring Lambda, decisions are saved in DynamoDB and S3, an AI agent explains the risky ones, and an analyst reads them in the portal. The foundation below builds and protects everything](docs/images/architecture.png)
 
-```mermaid
-flowchart BT
-  subgraph here["cloudformation-infra: this repository"]
-    direction LR
-    NET["Network<br/>private subnets, endpoints"]
-    ACC["Pipeline access<br/>no stored keys, safe limits"]
-    CI["Shared pipeline<br/>check, approve, deploy, delete"]
-  end
-  subgraph fraud["payment-fraud-platform"]
-    direction LR
-    K["Kafka"] --> SC["Fraud scoring<br/>Lambda, 5 rules"] --> DEC[("Decisions")] --> AG["AI agent<br/>writes reports"]
-  end
-  subgraph portal["risk-analytics-portal"]
-    direction LR
-    POR["Portal<br/>web page on EKS"]
-  end
-  here -->|"foundation"| fraud
-  here -->|"foundation"| portal
+Follow the numbers, from a payment to a decision:
 
-  classDef mine fill:#d5ecea,stroke:#0d7a73,stroke-width:3px,color:#16232a
-  classDef built fill:#ffffff,stroke:#0d7a73,color:#16232a
-  classDef person fill:#f1efe8,stroke:#5f5e5a,color:#2c2c2a
-  class NET,ACC,CI mine
-  class K,SC,DEC,AG,POR built
-```
+| Step | What happens | Tools |
+|---|---|---|
+| **1. Payments** | A simulator sends made-up card payments | Lambda, Python |
+| **2. Kafka** | Payments wait in line, and each card's payments stay in order | Amazon MSK Serverless |
+| **3. Scoring** | Five rules add points: approve, review or block | Lambda, Python, Docker |
+| **4. Data** | Every decision is saved for fast lookup and for history | DynamoDB, S3, Athena |
+| **5. AI agent** | Explains a risky payment in a short report with evidence | Claude on Amazon Bedrock |
+| **6. Portal** | Shows the riskiest payments first. It can only read | Streamlit, Amazon EKS |
+| **7. Analyst** | A person makes the final decision | |
 
-### How it works
+Think of a building: **this repository is the green part**, the ground, the keys and the safety rules. The two application teams build on top of it: [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) (purple) and [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) (orange).
+
+### How the foundation works
 
 1. **The network** is private: the applications have no route to the internet and reach AWS services through VPC endpoints.
 2. **Pipelines sign in with short-lived credentials** (OIDC), and each team can change only its own resources.
