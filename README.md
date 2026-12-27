@@ -2,6 +2,8 @@
 
 The **platform repository** of the payment fraud project: guardrails and the shared foundation that every application builds on, managed with AWS CloudFormation and GitLab CI/CD.
 
+**[Project 1: Payment Fraud Detection, the whole project in diagrams](PROJECT-1-Payment-Fraud-Detection.md)**
+
 **[Infrastructure overview (diagrams)](docs/OVERVIEW.md)** · **[All documents](docs/README.md)**
 
 ## The project in one picture
@@ -72,6 +74,7 @@ cloudformation-infra/
 │   └── prod/network.json
 ├── docs/                       overview, index, architecture picture
 ├── .gitlab-ci.yml
+├── PROJECT-1-Payment-Fraud-Detection.md   the whole project in diagrams
 └── README.md
 ```
 
