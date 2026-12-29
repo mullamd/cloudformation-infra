@@ -7,6 +7,6 @@
   {"ParameterKey": "PublicSubnetBCidr", "ParameterValue": "10.10.1.0/24"},
   {"ParameterKey": "PrivateSubnetACidr", "ParameterValue": "10.10.10.0/24"},
   {"ParameterKey": "PrivateSubnetBCidr", "ParameterValue": "10.10.11.0/24"},
-  {"ParameterKey": "EnableInterfaceEndpoints", "ParameterValue": "true"},
+  {"ParameterKey": "EnableInterfaceEndpoints", "ParameterValue": "false"},
   {"ParameterKey": "InterfaceEndpointAzCount", "ParameterValue": "1"}
 ]
