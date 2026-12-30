@@ -22,7 +22,7 @@ Follow the numbers, from a payment to a decision:
 | **6. Portal** | Shows the riskiest payments first. It can only read | Streamlit, Amazon EKS |
 | **7. Analyst** | A person makes the final decision | |
 
-Think of a building: **this repository is the green part**, the ground, the keys and the safety rules. The two application teams build on top of it: [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) (purple) and [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) (orange).
+Think of a building: **this repository is the green part**, the ground, the keys and the safety rules. The two application teams build on top of it: [payment-fraud-platform](https://github.com/mullamd/payment-fraud-platform) (purple) and [risk-analytics-portal](https://github.com/mullamd/risk-analytics-portal) (orange).
 
 ### How the foundation works
 
@@ -49,8 +49,8 @@ A resource belongs to **the team that uses it**. It moves here, to the shared fo
 
 | Repository | Owns (in its own `infra/` folder) | Uses from this repository |
 |---|---|---|
-| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Its KMS key, MSK, DynamoDB tables, S3, Glue and Athena, the scoring and simulator Lambdas, the AI investigation agent, ECR repository, roles, dashboard | Network, its pipeline roles, the permissions boundary, CI templates |
-| [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | The EKS cluster and node group, its ECR repository, the portal pod role (read-only on fraud data) | Network, its pipeline roles, the permissions boundary, CI templates |
+| [payment-fraud-platform](https://github.com/mullamd/payment-fraud-platform) | Its KMS key, MSK, DynamoDB tables, S3, Glue and Athena, the scoring and simulator Lambdas, the AI investigation agent, ECR repository, roles, dashboard | Network, its pipeline roles, the permissions boundary, CI templates |
+| [risk-analytics-portal](https://github.com/mullamd/risk-analytics-portal) | The EKS cluster and node group, its ECR repository, the portal pod role (read-only on fraud data) | Network, its pipeline roles, the permissions boundary, CI templates |
 
 Every repository's pipeline signs in with its own OIDC role, may only change its own stacks, and may only create IAM roles that carry the permissions boundary. Names and IDs are shared through SSM Parameter Store (`/pfp/<env>/<product>/...`), never hard-coded.
 

@@ -2,7 +2,7 @@
 
 How the AWS foundation of the payment fraud platform is built, deployed and protected, in diagrams. Every document is listed in the [docs index](README.md).
 
-Whole project (fraud detection flow, all three repositories): [project overview](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform/-/blob/main/docs/OVERVIEW.md).
+Whole project (fraud detection flow, all three repositories): [project overview](https://github.com/mullamd/payment-fraud-platform/blob/main/docs/OVERVIEW.md).
 
 | | |
 |---|---|
