@@ -27,8 +27,8 @@ Every document for the AWS infrastructure, and where to find the rest of the pro
 
 | Repository | Owns | Documents |
 |---|---|---|
-| [payment-fraud-platform](https://gitlab.com/cloud-engineering-lab1/payment-fraud-platform) | Backend code and its own `infra/`: KMS key, MSK, DynamoDB, S3, Athena, Lambdas, ECR, roles | Project overview, architecture, workflow, data contract, environments, cost, notifications, build guide (`docs/`) |
-| [risk-analytics-portal](https://gitlab.com/cloud-engineering-lab1/risk-analytics-portal) | Portal code, Helm chart and its own `infra/`: KMS key, EKS, ECR, pod role | Portal README |
+| [payment-fraud-platform](https://github.com/mullamd/payment-fraud-platform) | Backend code and its own `infra/`: KMS key, MSK, DynamoDB, S3, Athena, Lambdas, ECR, roles | Project overview, architecture, workflow, data contract, environments, cost, notifications, build guide (`docs/`) |
+| [risk-analytics-portal](https://github.com/mullamd/risk-analytics-portal) | Portal code, Helm chart and its own `infra/`: KMS key, EKS, ECR, pod role | Portal README |
 
 ## Keeping documents current
 
